@@ -36,6 +36,10 @@ class DownloadJob:
     extra_metadata: Optional[Dict[str, str]] = None
     spotify_thumbnail: Optional[str] = None
     needs_quality_prompt: bool = False
+    skip_archive: bool = False
+    subscription_video_id: Optional[str] = None
+    retry_of: Optional[str] = None
+    resume_id: Optional[str] = None
 
     # True when yt-dlp skipped this entry because it already exists in the download archive
     was_archive_skipped: bool = False
@@ -59,6 +63,7 @@ class DownloadJob:
     # Full path of the final output file when the engine knows it (avoids guessing
     # "newest file in folder", which mis-attributes files with concurrent workers).
     output_path: str = ""
+    final_outputs: list = field(default_factory=list, repr=False)
 
     def to_dict(self) -> Dict[str, Any]:
         return {k: v for k, v in self.__dict__.items() if not k.startswith("_")}
@@ -73,8 +78,11 @@ class AppState:
         history_manager: Optional[HistoryManager] = None,
     ):
         from ..extractors.referer import is_valid_streaming_referer
+        from ..engine.rust_accel import sync_from_config
 
         self.config_manager = config_manager or ConfigManager()
+        if self.config_manager.config_path.exists():
+            sync_from_config(bool(self.config_manager.get("use_rust_core", True)))
         self.history_manager = history_manager or HistoryManager()
         self.lock = threading.Lock()
         self.stop_requested = False

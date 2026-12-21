@@ -10,6 +10,7 @@ parity testing and benchmarking.
 from __future__ import annotations
 
 import os
+import threading
 from contextlib import contextmanager
 from typing import Any, Iterator, List, Optional
 
@@ -19,6 +20,7 @@ __all__ = [
     "rust_core",
     "is_rust_enabled",
     "set_rust_enabled",
+    "sync_from_config",
     "get_rust_capabilities",
     "force_python_fallback",
 ]
@@ -26,30 +28,43 @@ __all__ = [
 try:
     import ytdlp_rust_core as _rust_core  # type: ignore[import-not-found]
     HAS_RUST_CORE: bool = True
-    RUST_CORE_VERSION: Optional[str] = getattr(_rust_core, "__version__", "0.2.0")
+    RUST_CORE_VERSION: Optional[str] = getattr(_rust_core, "__version__", "0.3.0")
     rust_core: Optional[Any] = _rust_core
 except ImportError:
     HAS_RUST_CORE = False
     RUST_CORE_VERSION = None
     rust_core = None
 
-_FORCE_PYTHON: bool = os.environ.get("YTDLP_WS_DISABLE_RUST", "").strip().lower() in (
+_ENV_DISABLED: bool = os.environ.get("YTDLP_WS_DISABLE_RUST", "").strip().lower() in (
     "1",
     "true",
     "yes",
     "on",
 )
+_STATE_LOCK = threading.Lock()
+_FORCE_PYTHON: bool = _ENV_DISABLED
+_CONTEXT_FALLBACK_DEPTH: int = 0
 
 
 def is_rust_enabled() -> bool:
     """Return True when `ytdlp_rust_core` is compiled, importable, and not disabled."""
-    return HAS_RUST_CORE and not _FORCE_PYTHON
+    return HAS_RUST_CORE and not _FORCE_PYTHON and _CONTEXT_FALLBACK_DEPTH == 0
 
 
 def set_rust_enabled(enabled: bool) -> bool:
     """Enable or disable Rust acceleration at runtime. Returns the new active state."""
     global _FORCE_PYTHON
-    _FORCE_PYTHON = not bool(enabled)
+    with _STATE_LOCK:
+        _FORCE_PYTHON = not bool(enabled)
+    return is_rust_enabled()
+
+
+def sync_from_config(enabled: bool) -> bool:
+    """Apply persisted `use_rust_core` config unless overridden by env var or fallback context."""
+    global _FORCE_PYTHON
+    with _STATE_LOCK:
+        if not _ENV_DISABLED and _CONTEXT_FALLBACK_DEPTH == 0:
+            _FORCE_PYTHON = not bool(enabled)
     return is_rust_enabled()
 
 
@@ -66,10 +81,11 @@ def get_rust_capabilities() -> List[str]:
 @contextmanager
 def force_python_fallback() -> Iterator[None]:
     """Context manager that temporarily disables Rust acceleration (for tests & benchmarks)."""
-    global _FORCE_PYTHON
-    prev = _FORCE_PYTHON
-    _FORCE_PYTHON = True
+    global _CONTEXT_FALLBACK_DEPTH
+    with _STATE_LOCK:
+        _CONTEXT_FALLBACK_DEPTH += 1
     try:
         yield
     finally:
-        _FORCE_PYTHON = prev
+        with _STATE_LOCK:
+            _CONTEXT_FALLBACK_DEPTH = max(0, _CONTEXT_FALLBACK_DEPTH - 1)

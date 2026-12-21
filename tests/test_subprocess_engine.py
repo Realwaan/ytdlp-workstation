@@ -47,9 +47,10 @@ def test_subprocess_success_with_progress_parsing(tmp_path):
     job = DownloadJob(url="https://www.youtube.com/watch?v=123")
     config = make_config(download_dir=str(tmp_path))
 
+    (tmp_path / "video.mp4").write_bytes(b"video")
     lines = [
         "PROGRESS|P=50.0|D=50MB|T=100MB|S=5.0MB/s|E=00:10|F=2/4",
-        "[download] Destination: /path/to/video.mp4",
+        "[download] Destination: video.mp4",
     ]
 
     fake_proc = _FakeProc(lines=lines, returncode=0)
@@ -74,7 +75,7 @@ def test_subprocess_success_with_progress_parsing(tmp_path):
     assert progress_calls[1] == 100.0
 
 
-def test_subprocess_lenient_success_at_99_percent(tmp_path):
+def test_subprocess_nonzero_at_99_percent_is_failure(tmp_path):
     job = DownloadJob(url="https://www.youtube.com/watch?v=123")
     config = make_config(download_dir=str(tmp_path))
 
@@ -89,8 +90,8 @@ def test_subprocess_lenient_success_at_99_percent(tmp_path):
     ):
         result = run_subprocess_download(job, config)
 
-    assert result is True
-    assert job.status == "COMPLETED"
+    assert result is False
+    assert job.status == "FAILED"
 
 
 def test_subprocess_cancellation_via_is_cancelled(tmp_path):
@@ -159,6 +160,7 @@ def test_subprocess_aria2c_progress_parsing(tmp_path):
     job = DownloadJob(url="https://www.youtube.com/watch?v=123")
     config = make_config(download_dir=str(tmp_path))
 
+    (tmp_path / "video.mp4").write_bytes(b"video")
     lines = [
         "[#408b72 15MiB/42MiB(35%) CN:16 DL:12MiB ETA:2s]",
         "[Merger] Merging formats into \"video.mp4\"",
@@ -183,7 +185,7 @@ def test_subprocess_aria2c_progress_parsing(tmp_path):
     assert ("PROCESSING", 100.0, "12MiB/s") in progress_snapshots
 
 
-def test_fragment_merger_stitches_and_cleans_up(tmp_path):
+def test_fragment_merger_stitches_and_cleans_up(tmp_path, fake_remux):
     from ytdlp_workstation.engine.fragment_merger import (
         find_fragment_groups,
         merge_fragment_group,
@@ -200,15 +202,11 @@ def test_fragment_merger_stitches_and_cleans_up(tmp_path):
     assert len(groups[base]) == 2
 
     progress_updates = []
-    with patch("ytdlp_workstation.engine.fragment_merger.subprocess.run") as mock_ff:
-        mock_ff.return_value = MagicMock(returncode=1)  # keep raw stitched file for byte assertion
-        merged = merge_fragment_group(
-            directory=tmp_path,
-            base_name=base,
-            frags=groups[base],
-            output_title="Clean Movie Title",
-            on_progress=lambda j: progress_updates.append((j.status, j.fragment_str)),
-        )
+    merged = merge_fragment_group(
+        directory=tmp_path, base_name=base, frags=groups[base],
+        output_title="Clean Movie Title",
+        on_progress=lambda j: progress_updates.append((j.status, j.fragment_str)),
+    )
 
     assert merged is not None
     assert merged.name == "Clean Movie Title.mp4"
@@ -229,6 +227,7 @@ def test_find_fragment_groups_ignores_fragments_claimed_by_other_jobs(tmp_path):
     (tmp_path / f"{base_a}-Frag1").write_bytes(b"A1")
     (tmp_path / f"{base_b}-Frag1").write_bytes(b"B1")
 
+    fragment_registry.claim("job-a", str(tmp_path / base_a))
     fragment_registry.claim("job-b", str(tmp_path / base_b))
     try:
         groups_a = find_fragment_groups(tmp_path, for_job="job-a")
@@ -238,6 +237,7 @@ def test_find_fragment_groups_ignores_fragments_claimed_by_other_jobs(tmp_path):
         groups_b = find_fragment_groups(tmp_path, for_job="job-b")
         assert base_b in groups_b
     finally:
+        fragment_registry.release("job-a")
         fragment_registry.release("job-b")
 
 
@@ -246,6 +246,7 @@ def test_subprocess_merger_line_sets_final_filename(tmp_path):
     job = DownloadJob(url="https://www.youtube.com/watch?v=123")
     config = make_config(download_dir=str(tmp_path))
 
+    (tmp_path / "My Video [abc123].mkv").write_bytes(b"movie")
     lines = [
         "[download] Destination: /path/to/video.f137.mp4",
         '[Merger] Merging formats into "My Video [abc123].mkv"',
@@ -270,8 +271,9 @@ def test_subprocess_extract_audio_sets_final_filename(tmp_path):
     job = DownloadJob(url="https://www.youtube.com/watch?v=123")
     config = make_config(download_dir=str(tmp_path))
 
+    (tmp_path / "song.mp3").write_bytes(b"audio")
     lines = [
-        "[ExtractAudio] Destination: /path/to/song.mp3",
+        "[ExtractAudio] Destination: song.mp3",
     ]
     fake_proc = _FakeProc(lines=lines, returncode=0)
 

@@ -3,6 +3,7 @@ SQLite High-Performance Database Engine with Write-Ahead Logging (WAL).
 Replaces fragile JSON and flat files for download archiving, job history, and channel subscriptions.
 """
 
+import json
 import sqlite3
 import threading
 from pathlib import Path
@@ -75,6 +76,11 @@ class DatabaseEngine:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_status ON download_jobs(status);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_created ON download_jobs(created_at);")
 
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(download_jobs)")}
+            for column in ("retry_options", "output_path", "saved_filename"):
+                if column not in columns:
+                    conn.execute(f"ALTER TABLE download_jobs ADD COLUMN {column} TEXT")
+
             # 3. Channel & Creator Subscriptions Table
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS subscriptions (
@@ -140,11 +146,16 @@ class DatabaseEngine:
         job_id = job_dict.get("id") or str(uuid.uuid4())[:8]
         with self._lock, self._get_connection() as conn:
             conn.execute("""
-                INSERT INTO download_jobs (id, url, title, preset, status, progress, size, duration, error, target_dir, finished_at)
-                VALUES (:id, :url, :title, :preset, :status, :progress, :size, :duration, :error, :target_dir, CURRENT_TIMESTAMP)
+                INSERT INTO download_jobs (id, url, title, preset, status, progress, size, duration, error, target_dir, retry_options, output_path, saved_filename, finished_at)
+                VALUES (:id, :url, :title, :preset, :status, :progress, :size, :duration, :error, :target_dir, :retry_options, :output_path, :saved_filename, CURRENT_TIMESTAMP)
                 ON CONFLICT(id) DO UPDATE SET
                     title=excluded.title,
                     status=excluded.status,
+                    preset=excluded.preset,
+                    target_dir=excluded.target_dir,
+                    output_path=excluded.output_path,
+                    saved_filename=excluded.saved_filename,
+                    retry_options=excluded.retry_options,
                     progress=excluded.progress,
                     size=excluded.size,
                     duration=excluded.duration,
@@ -160,7 +171,10 @@ class DatabaseEngine:
                 "size": job_dict.get("size", ""),
                 "duration": job_dict.get("duration", ""),
                 "error": job_dict.get("error", ""),
-                "target_dir": job_dict.get("target_dir", "")
+                "target_dir": job_dict.get("target_dir", ""),
+                "output_path": job_dict.get("output_path", ""),
+                "saved_filename": job_dict.get("saved_filename", ""),
+                "retry_options": json.dumps(job_dict.get("retry_options") or {}),
             })
             conn.commit()
 
@@ -171,14 +185,20 @@ class DatabaseEngine:
                 cur = conn.execute("""
                     SELECT * FROM download_jobs 
                     WHERE title LIKE ? OR url LIKE ? 
-                    ORDER BY created_at DESC LIMIT ?;
+                    ORDER BY created_at DESC, rowid DESC LIMIT ?;
                 """, (f"%{search}%", f"%{search}%", limit))
             else:
                 cur = conn.execute("""
                     SELECT * FROM download_jobs 
-                    ORDER BY created_at DESC LIMIT ?;
+                    ORDER BY created_at DESC, rowid DESC LIMIT ?;
                 """, (limit,))
-            return [dict(row) for row in cur.fetchall()]
+            rows = [dict(row) for row in cur.fetchall()]
+            for row in rows:
+                try:
+                    row["retry_options"] = json.loads(row["retry_options"] or "{}")
+                except ValueError:
+                    row["retry_options"] = {}
+            return rows
 
     def clear_history(self) -> None:
         """Delete all history entries."""
@@ -191,7 +211,7 @@ class DatabaseEngine:
     def add_subscription(self, url: str, title: Optional[str] = None, interval_mins: int = 60, preset_id: int = 1, folder: Optional[str] = None) -> int:
         """Register a new channel/creator subscription."""
         with self._lock, self._get_connection() as conn:
-            cur = conn.execute("""
+            conn.execute("""
                 INSERT INTO subscriptions (url, title, check_interval_mins, preset_id, custom_folder)
                 VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(url) DO UPDATE SET
@@ -201,8 +221,9 @@ class DatabaseEngine:
                     custom_folder=excluded.custom_folder,
                     enabled=1;
             """, (url, title or url, interval_mins, preset_id, folder or ""))
+            row = conn.execute("SELECT id FROM subscriptions WHERE url = ?", (url,)).fetchone()
             conn.commit()
-            return cur.lastrowid
+            return row["id"]
 
     def list_subscriptions(self, enabled_only: bool = False) -> List[Dict[str, Any]]:
         """List all subscriptions."""
@@ -287,7 +308,10 @@ class DatabaseEngine:
 
     def vacuum(self) -> None:
         """Rebuild SQLite database file to reclaim unused space and optimize indices."""
-        with self._lock, self._get_connection() as conn:
+        with self._lock:
+            conn = self._get_connection()
+            if conn.in_transaction:
+                conn.commit()
             conn.execute("VACUUM;")
 
 

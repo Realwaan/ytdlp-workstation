@@ -16,7 +16,7 @@ Whenever you copy a video link from YouTube, TikTok, Instagram, Twitter/X, Reddi
 ### ⚡ Option 1: 1-Line PowerShell Web Installer (Fastest for Windows)
 Open PowerShell and run this single command to install and set up your Desktop shortcut automatically:
 ```powershell
-powershell -c "irm https://raw.githubusercontent.com/Realwaan/ytdlp-workstation/main/install.ps1 | iex"
+powershell -c "irm https://raw.githubusercontent.com/Realwaan/ytdlp-workstation/main/scripts/install.ps1 | iex"
 ```
 
 ---
@@ -39,19 +39,39 @@ ytdlp-workstation
 ### 💻 Option 3: Portable Clone & Run (Zero Installation)
 If you prefer running it portably from a dedicated folder:
 1. Clone or download this repo.
-2. Double-click **`run.bat`** (or **`setup.bat`**).
+2. Double-click **`run.bat`** (or **`scripts\setup.bat`**).
    - Auto-checks and installs Python if needed
    - Downloads official `yt-dlp.exe` and `ffmpeg.exe`
    - Initializes local `downloads/` folder
-3. Double-click **`create_desktop_shortcut.bat`** to pin a shortcut to your Desktop!
+3. Double-click **`scripts\create_desktop_shortcut.bat`** to pin a shortcut to your Desktop!
 
 ---
+
+## Recover an interrupted queue
+
+The interactive workstation saves unfinished jobs in `queue.sqlite3` beside `config.json`. After a restart, the queue opens **paused**. Run `queue` to review it, `cancel <ID>` to remove one job, `clearqueue` to remove all waiting jobs, or `resume` to start processing. After clearing a restored queue, run `resume` to start new downloads. The standalone rank runner uses an in-memory queue.
+
+The preset and destination are fixed when you enqueue a job. Identical requests are blocked while queued or running. Different clip ranges, presets or destinations can be queued separately. Only one workstation at a time can use the recovery database. A second session logs a warning and runs in memory.
+
+The database stores URLs, referers, filenames and output settings locally. Signed links can contain sensitive query parameters and can expire. Jobs with custom request headers are session-only. A crash during finalization can leave a completed file on disk and its job in the paused queue. Check the destination before resuming.
+
+## File recovery and clipboard privacy
+
+Use a dedicated downloads folder. Failed jobs leave recovery fragments and sidecar artwork in place. Startup reports pending fragments. Run `merge` to recover groups in the configured folder. A successful remux writes a separately named file if the destination already exists. Keep enough free space for the original, staging copy and remuxed output.
+
+In the local `dashboard`, select **Retry** beside a failed or cancelled job to queue it with its saved options. The button stays disabled while that retry is queued or running. Older history entries may lack some settings. Raw cookies and request headers are excluded from retry settings.
+
+In clipboard prompt mode, declining a link skips external lookups. Automatic mode can resolve links immediately. With no-watermark lookup enabled, TikTok links can be sent to TikWM. Disable that option in settings to skip these automatic lookups.
+
+## Local verification
+
+Run `python -m pytest` from the checkout. Rust-only tests require a compiled extension. Use `scripts\build_rust.bat` after installing the development dependencies and Rust toolchain. For a separate fallback run, set `YTDLP_WS_DISABLE_RUST=1` in the test process. The optional FFmpeg integration test uses a locally generated tone.
 
 ## 🚀 Quick Start
 
 1. **Launch**:
    - Double-click **`YT-DLP Auto-Downloader`** on your **Desktop**, or
-   - Double-click [run.bat](file:///f:/YTDLP/run.bat) in `f:\YTDLP`.
+   - Double-click [run.bat](run.bat) in your checkout.
 2. **Download & Pick Quality**:
    - Copy any video URL in your browser (`Ctrl+C`).
    - The terminal detects it and displays the **Video Quality Picker**:
@@ -92,8 +112,10 @@ Type these commands directly at the `>>> ` prompt anytime:
 | `spotify <URL>` | Download Spotify track, album, or playlist in **320kbps MP3** with tags & art |
 | `queue` / `qstatus` | View real-time concurrent queue status and parallel workers |
 | `workers <1-5>` | Set number of concurrent parallel downloads *(e.g. `workers 3`)* |
+| `fragments`, `fragments auto`, `fragments 1-32` | Show or set parallel fragments for new segmented downloads |
 | `pause` / `resume` | Pause or resume processing of the download queue |
-| `cancel <ID>` | Cancel a pending queued download task |
+| `cancel <ID>` | Cancel a queued or active download |
+| `clearqueue` | Remove all waiting jobs from the saved and live queue |
 | `codec <compat/quality>` | Force H.264/AAC for TV compatibility or AV1/VP9 for maximum quality |
 | `archive [toggle/clear]` | Manage `--download-archive` duplicate blocker |
 | `trim <start>-<end> <URL>` | Download only a specific time segment *(e.g. `trim 01:15-02:30 https://...`)* |
@@ -130,7 +152,7 @@ Type these commands directly at the `>>> ` prompt anytime:
 | `clean <1..N> [delogo/crop]` | Remove corner watermark (delogo) or crop banner from video |
 | `norm [on/off/toggle]` | EBU R128 international broadcast audio loudness normalization (-16 LUFS) |
 | `lyrics [on/off | song]` | Synchronized lyrics (.lrc) auto-downloading & LRCLIB search query |
-| `dashboard` / `web [port]` | Launch modern glassmorphic web dashboard & local REST telemetry server |
+| `dashboard` / `web [port]` | Open the local dashboard to monitor the queue, see errors and retry jobs |
 | `sub <list/add/toggle/check>` | Automated channel subscriptions & background upload monitor |
 | `webhook <list/add/test>` | Discord and HTTP JSON webhook completion notifications |
 | `batch <file.txt>` | Import multi-line text file of URLs and enqueue downloads |
@@ -166,7 +188,7 @@ To download age-restricted YouTube videos, Instagram posts, or Twitter/X sensiti
 
 ## ✂️ Video Trimming & Clip Extractor
 
-Download short clips directly without wasting bandwidth downloading full hours-long videos:
+Use either command to request a time range. Automatic filenames include the range, such as `[clip 01.15-02.30]`, so the full recording and different clips can coexist. If you set a custom filename template, choose a distinct name for each clip. Clips bypass the download archive.
 ```text
 trim 01:15-02:30 https://www.youtube.com/watch?v=...
 clip 10:00-15:00 https://www.youtube.com/watch?v=...
@@ -268,16 +290,19 @@ The workstation actively monitors your target download drive:
 
 ---
 
-## 🛡️ 99.9% Download Success Rate & Antivirus Resilience
+## Download speed
 
-Windows antivirus real-time scanners (Windows Defender, Search Indexer) frequently lock temporary `.part` files as soon as download fragments finish writing, causing `[WinError 32] The process cannot access the file because it is being used by another process`.
+Use `limit off` to remove the workstation's rate cap. With `workers 1` and no cap, `fragments auto` requests up to 32 segments in parallel for HLS Turbo and yt-dlp's native fragmented downloads. Other automatic configurations use 16 per job. These settings take effect when the next job starts.
 
-The workstation applies 5 enterprise-grade hardening layers:
-1. **Direct Fragment Writing (`--no-part`)**: Writes chunks directly without intermediate `.part` files, completely eliminating lock rename collisions.
-2. **Byte-Range 416 Immunity (`--no-continue`)**: Cloud streaming CDNs reject partial resume byte-ranges on HLS fragments with `HTTP Error 416`. Re-fetching individual stalled 2MB chunks prevents stream corruption without restarting the entire download.
-3. **25x File Access Retries (`--file-access-retries 25`)**: Retries file access with exponential backoff if an antivirus scanner briefly inspects a file.
-4. **25x Fragment Retries (`--fragment-retries 25`)**: Automatically retries any transient connection drops or fragment stalls.
-5. **Exponential Retry Sleep (`--retry-sleep fragment:exp=1:20`)**: Sleeps smoothly to give Windows Defender time to release file locks before writing.
+Run `fragments` to see the current setting. More requests can help when a server takes time to respond. If your host starts returning errors or speeds drop, try `fragments 16` or `fragments 8`. The setting does not change the number of connections used for ordinary direct files.
+
+## 🛡️ Download retries and antivirus compatibility
+
+Both engines use temporary `.part` files. For ordinary direct media links, the queue makes a short HTTP HEAD request to check for byte ranges, a known length and a strong ETag. When all three are available, it uses yt-dlp's HTTP downloader and a job-specific folder under `.workstation-parts`. The same job or a retry can continue from the saved offset if the URL and version still match. Ineligible transfers, including clips, playlists, authenticated requests and HLS, use the normal restart policy. Set `resume_direct_downloads` to `false` in `config.json` to disable these checks.
+
+HTTP and fragment retries use exponential delays capped at 20 seconds. File access and fragment downloads allow up to 25 retries. A fragment that remains unavailable fails the job. If a file lock persists, close applications using the file before retrying.
+
+The queue uses FFprobe when available to sample up to 128 packets per reported output. It looks for audio or video beyond attached artwork before adding new IDs to the archive. This check can catch invalid containers and empty streams. Damage later in a file may go undetected. A failed check leaves the file in place for inspection. Move it before retrying if necessary. With `verify_media` disabled or FFprobe missing, yt-dlp uses basic non-empty output checks. Archive skips require no new output.
 
 ---
 
@@ -301,17 +326,17 @@ Powered by `yt-dlp`:
 
 | Path | Description |
 |---|---|
-| [run.bat](file:///f:/YTDLP/run.bat) | **1-Click Launcher** - Double-click to launch the workstation immediately |
-| [bin/](file:///f:/YTDLP/bin/) | Bundled standalone executables (`yt-dlp.exe`, `ffmpeg.exe`, `ffprobe.exe`, `aria2c.exe`) |
-| [data/](file:///f:/YTDLP/data/) | User configuration, history logs, and download archive (`config.json`, `history.json`, `archive.txt`) |
-| [scripts/](file:///f:/YTDLP/scripts/) | Setup utilities, desktop shortcut creator, and installer scripts |
-| [ytdlp_workstation/](file:///f:/YTDLP/ytdlp_workstation/) | Core modular package (`core/`, `engine/`, `extractors/`, `queue/`, `web/`, `utils/`, `cli/`) |
-| [downloads/](file:///f:/YTDLP/downloads/) | Default folder where downloaded media and music are saved |
-| [tests/](file:///f:/YTDLP/tests/) | Full Pytest automated test suite (172 unit & integration tests) |
-| [pyproject.toml](file:///f:/YTDLP/pyproject.toml) | Modern PEP 621 Python package configuration (v2.0) |
-| [requirements.txt](file:///f:/YTDLP/requirements.txt) | Python dependencies (`colorama`, `pyperclip`, `yt-dlp`) |
-| [.gitignore](file:///f:/YTDLP/.gitignore) | Git ignore rules excluding binaries (>100MB), personal downloads, and user logs |
-| [LICENSE](file:///f:/YTDLP/LICENSE) | Open source MIT License |
+| [run.bat](run.bat) | **1-Click Launcher** - Double-click to launch the workstation immediately |
+| [bin/](bin/) | Local executables, excluded from Git (`yt-dlp.exe`, `ffmpeg.exe`, `ffprobe.exe`, `aria2c.exe`) |
+| [data/](data/) | User configuration, history logs, and download archive (`config.json`, `history.json`, `archive.txt`, `queue.sqlite3`) |
+| [scripts/](scripts/) | Setup utilities, desktop shortcut creator, and installer scripts |
+| [ytdlp_workstation/](ytdlp_workstation/) | Core modular package (`core/`, `engine/`, `extractors/`, `queue/`, `web/`, `utils/`, `cli/`) |
+| [downloads/](downloads/) | Default folder where downloaded media and music are saved |
+| [tests/](tests/) | Local pytest unit and integration tests |
+| [pyproject.toml](pyproject.toml) | Modern PEP 621 Python package configuration (v2.1) |
+| [requirements.txt](requirements.txt) | Python dependencies (`colorama`, `pyperclip`, `yt-dlp`) |
+| [.gitignore](.gitignore) | Git ignore rules excluding binaries (>100MB), personal downloads, and user logs |
+| [LICENSE](LICENSE) | Open source MIT License |
 
 ---
 

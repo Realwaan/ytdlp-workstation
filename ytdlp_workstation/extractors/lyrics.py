@@ -16,9 +16,29 @@ import urllib.request
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
+from ..engine.rust_accel import is_rust_enabled, rust_core
+
 LRCLIB_GET_URL = "https://lrclib.net/api/get"
 LRCLIB_SEARCH_URL = "https://lrclib.net/api/search"
-USER_AGENT = "yt-dlp-workstation/2.0 (https://github.com/Realwaan/ytdlp-workstation)"
+USER_AGENT = "yt-dlp-workstation/2.1 (https://github.com/Realwaan/ytdlp-workstation)"
+
+
+def _http_get_json(url: str, headers: Dict[str, str], timeout: float) -> Any:
+    if (
+        is_rust_enabled()
+        and rust_core is not None
+        and getattr(urllib.request.urlopen, "__module__", "") == "urllib.request"
+        and hasattr(rust_core, "fetch_urls_parallel")
+    ):
+        res = rust_core.fetch_urls_parallel([(url, headers)], float(timeout))
+        if res and res[0] is not None:
+            status, _final_url, body = res[0]
+            if 200 <= int(status) < 300:
+                return json.loads(body)
+        return None
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
 def fetch_lyrics(
@@ -56,20 +76,18 @@ def fetch_lyrics(
     }
 
     try:
-        req = urllib.request.Request(target_url, headers=headers)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            if data and (data.get("syncedLyrics") or data.get("plainLyrics")):
-                return {
-                    "id": data.get("id"),
-                    "track_name": data.get("trackName") or clean_track,
-                    "artist_name": data.get("artistName") or clean_artist,
-                    "album_name": data.get("albumName", ""),
-                    "duration": data.get("duration", 0),
-                    "instrumental": bool(data.get("instrumental", False)),
-                    "plain_lyrics": data.get("plainLyrics") or "",
-                    "synced_lyrics": data.get("syncedLyrics") or "",
-                }
+        data = _http_get_json(target_url, headers=headers, timeout=timeout)
+        if data and (data.get("syncedLyrics") or data.get("plainLyrics")):
+            return {
+                "id": data.get("id"),
+                "track_name": data.get("trackName") or clean_track,
+                "artist_name": data.get("artistName") or clean_artist,
+                "album_name": data.get("albumName", ""),
+                "duration": data.get("duration", 0),
+                "instrumental": bool(data.get("instrumental", False)),
+                "plain_lyrics": data.get("plainLyrics") or "",
+                "synced_lyrics": data.get("syncedLyrics") or "",
+            }
     except Exception:
         # Fallback to search query
         pass
@@ -95,35 +113,33 @@ def search_lyrics(query: str, timeout: float = 6.0) -> Optional[Dict[str, Any]]:
     }
 
     try:
-        req = urllib.request.Request(target_url, headers=headers)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            results = json.loads(resp.read().decode("utf-8", errors="replace"))
-            if isinstance(results, list):
-                # Prioritize items with syncedLyrics
-                for item in results:
-                    if item.get("syncedLyrics"):
-                        return {
-                            "id": item.get("id"),
-                            "track_name": item.get("trackName", ""),
-                            "artist_name": item.get("artistName", ""),
-                            "album_name": item.get("albumName", ""),
-                            "duration": item.get("duration", 0),
-                            "instrumental": bool(item.get("instrumental", False)),
-                            "plain_lyrics": item.get("plainLyrics") or "",
-                            "synced_lyrics": item.get("syncedLyrics") or "",
-                        }
-                for item in results:
-                    if item.get("plainLyrics"):
-                        return {
-                            "id": item.get("id"),
-                            "track_name": item.get("trackName", ""),
-                            "artist_name": item.get("artistName", ""),
-                            "album_name": item.get("albumName", ""),
-                            "duration": item.get("duration", 0),
-                            "instrumental": bool(item.get("instrumental", False)),
-                            "plain_lyrics": item.get("plainLyrics") or "",
-                            "synced_lyrics": item.get("syncedLyrics") or "",
-                        }
+        results = _http_get_json(target_url, headers=headers, timeout=timeout)
+        if isinstance(results, list):
+            # Prioritize items with syncedLyrics
+            for item in results:
+                if item.get("syncedLyrics"):
+                    return {
+                        "id": item.get("id"),
+                        "track_name": item.get("trackName", ""),
+                        "artist_name": item.get("artistName", ""),
+                        "album_name": item.get("albumName", ""),
+                        "duration": item.get("duration", 0),
+                        "instrumental": bool(item.get("instrumental", False)),
+                        "plain_lyrics": item.get("plainLyrics") or "",
+                        "synced_lyrics": item.get("syncedLyrics") or "",
+                    }
+            for item in results:
+                if item.get("plainLyrics"):
+                    return {
+                        "id": item.get("id"),
+                        "track_name": item.get("trackName", ""),
+                        "artist_name": item.get("artistName", ""),
+                        "album_name": item.get("albumName", ""),
+                        "duration": item.get("duration", 0),
+                        "instrumental": bool(item.get("instrumental", False)),
+                        "plain_lyrics": item.get("plainLyrics") or "",
+                        "synced_lyrics": item.get("syncedLyrics") or "",
+                    }
     except Exception:
         pass
 

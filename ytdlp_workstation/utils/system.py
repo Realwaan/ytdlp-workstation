@@ -14,39 +14,45 @@ from typing import Any, Union
 from ..core.config import BASE_DIR, BIN_DIR, YTDLP_EXE, FFMPEG_EXE, DEFAULT_DOWNLOAD_DIR
 
 
+_WINDOWS_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+
+
 def sanitize_filename(name: str) -> str:
     """Sanitize string for safe cross-platform filesystem usage."""
     if not name:
         return "Untitled"
-    name = re.sub(r'[\\/*?:"<>|]', "", name)
-    return name.strip() or "Untitled"
+    name = re.sub(r'[\x00-\x1f\x7f\\/*?:"<>|]', "", str(name))
+    name = name.strip().rstrip(" .")
+    if not name or name in (".", ".."):
+        return "Untitled"
+    stem = name.split(".", 1)[0].upper()
+    if stem in _WINDOWS_RESERVED_NAMES:
+        name = f"_{name}"
+    return name
 
 
 def cleanup_orphaned_fragments(directory: Path = None, for_job: str = None) -> None:
-    """Clean up dangling *-Frag* files from interrupted downloads.
+    """Only clean a job's own fragments. No job means explicit manual cleanup."""
+    from ..engine.fragment_registry import claimed_by_others, owned_bases
 
-    Fragments belonging to other still-active jobs (claimed in the fragment
-    registry) are left alone so a failing worker can't wipe a sibling's download.
-    """
-    from ..engine.fragment_registry import claimed_by_others, fragment_base
-    from ..engine.rust_accel import is_rust_enabled, rust_core
-
-    try:
-        target_dir = Path(directory or DEFAULT_DOWNLOAD_DIR)
-        if target_dir.exists():
-            protected = claimed_by_others(for_job)
-            if is_rust_enabled() and rust_core is not None and hasattr(rust_core, "cleanup_orphaned_fragments"):
-                rust_core.cleanup_orphaned_fragments(str(target_dir), list(protected))
-                return
-            for f in target_dir.glob("*-Frag*"):
-                if protected and fragment_base(f.name) in protected:
-                    continue
-                try:
-                    f.unlink(missing_ok=True)
-                except Exception:
-                    pass
-    except Exception:
-        pass
+    folder = Path(directory or DEFAULT_DOWNLOAD_DIR)
+    protected = claimed_by_others(for_job)
+    allowed = owned_bases(for_job, folder) if for_job is not None else None
+    if allowed == set() or not folder.is_dir():
+        return
+    for path in folder.glob("*-Frag*"):
+        match = re.fullmatch(r"(.+)-Frag[0-9]+(?:\.part)?", path.name)
+        if not match or match[1] in protected or (allowed is not None and match[1] not in allowed):
+            continue
+        try:
+            if path.is_file() and not path.is_symlink():
+                path.unlink(missing_ok=True)
+        except OSError:
+            continue
 
 
 def get_free_disk_space_gb(directory: Path = None) -> float:

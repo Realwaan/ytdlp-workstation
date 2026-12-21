@@ -1,4 +1,4 @@
-"""Comprehensive tests and Rust-vs-Python parity suite for `ytdlp_rust_core` v0.2.0."""
+"""Comprehensive tests and Rust-vs-Python parity suite for `ytdlp_rust_core` v0.3.0."""
 
 import json
 import struct
@@ -13,8 +13,10 @@ import pytest
 from ytdlp_workstation.cli.command_dispatcher import handle_user_command
 from ytdlp_workstation.cli.commands import cmd_rust
 from ytdlp_workstation.cli.completion import get_completion_candidates
+from ytdlp_workstation.core.events import AppEvent, EventType
 from ytdlp_workstation.core.history import HistoryManager
 from ytdlp_workstation.core.state import AppState, DownloadJob
+from ytdlp_workstation.core.webhooks import WebhookDispatcher
 from ytdlp_workstation.engine import fragment_registry
 from ytdlp_workstation.engine.fragment_merger import (
     _find_embedded_second_ftyp_offset,
@@ -51,6 +53,7 @@ from ytdlp_workstation.extractors.web_sniffer import (
     _resolve_relative_url,
     extract_all_media_from_html,
     extract_media_from_html,
+    sniff_web_media,
     sniff_webpages_batch,
 )
 from ytdlp_workstation.utils.system import cleanup_orphaned_fragments
@@ -64,15 +67,20 @@ def _mp4_box64(fourcc: bytes, payload: bytes) -> bytes:
     return struct.pack(">I4sQ", 1, fourcc, 16 + len(payload)) + payload
 
 
+pytestmark = pytest.mark.skipif(not is_rust_enabled(), reason="Requires enabled Rust extension")
+
+
 def test_rust_core_loaded_capabilities_and_fallback_toggle():
     assert HAS_RUST_CORE is True
-    assert RUST_CORE_VERSION == "0.2.0"
+    assert RUST_CORE_VERSION == "0.3.0"
     assert is_rust_enabled() is True
 
     caps = get_rust_capabilities()
     assert "tokio_hls_turbo_downloader" in caps
     assert "dfa_media_url_engine" in caps
     assert "zero_copy_progress_parser" in caps
+    assert "incremental_archive_tail_sync" in caps
+    assert "http2_json_webhook_poster" in caps
 
     with force_python_fallback():
         assert is_rust_enabled() is False
@@ -104,7 +112,7 @@ def test_mp4_box_scanner_parity_32_and_64_bit(tmp_path: Path):
     assert [b[0] for b in rust_boxes] == ["ftyp", "moov", "mdat", "ftyp", "moof"]
 
 
-def test_fragment_merger_split_stream_and_stitch_parity(tmp_path: Path):
+def test_fragment_merger_split_stream_and_stitch_parity(tmp_path: Path, fake_remux):
     def _run_case(case_dir: Path, use_python: bool):
         case_dir.mkdir(parents=True, exist_ok=True)
         first_movie = (
@@ -123,14 +131,12 @@ def test_fragment_merger_split_stream_and_stitch_parity(tmp_path: Path):
         def _exec():
             groups = find_fragment_groups(case_dir)
             assert [num for num, _ in groups[base]] == [2, 10]
-            with patch("ytdlp_workstation.engine.fragment_merger.subprocess.run") as mock_ff:
-                mock_ff.return_value = MagicMock(returncode=1)
-                merged = merge_fragment_group(
-                    directory=case_dir,
-                    base_name=base,
-                    frags=groups[base],
-                    output_title="Recovered Stream",
-                )
+            merged = merge_fragment_group(
+                directory=case_dir,
+                base_name=base,
+                frags=groups[base],
+                output_title="Recovered Stream",
+            )
             return merged, (case_dir / base).read_bytes()
 
         if use_python:
@@ -163,6 +169,7 @@ def test_fragment_merger_respects_cancellation_and_orphan_cleanup(tmp_path: Path
     assert job.status == "CANCELLED"
     assert (tmp_path / f"{base}-Frag1").exists()
 
+    fragment_registry.claim(job.id, str(tmp_path / base))
     fragment_registry.claim("sibling-job", str(tmp_path / other))
     try:
         cleanup_orphaned_fragments(tmp_path, for_job=job.id)
@@ -170,6 +177,7 @@ def test_fragment_merger_respects_cancellation_and_orphan_cleanup(tmp_path: Path
         assert not (tmp_path / f"{base}-Frag2.part").exists()
         assert (tmp_path / f"{other}-Frag1").exists()
     finally:
+        fragment_registry.release(job.id)
         fragment_registry.release("sibling-job")
 
 
@@ -257,7 +265,7 @@ def test_archive_loader_and_progress_line_parser_parity(tmp_path: Path):
     assert hm_rust.is_archived("7400001") is True
     assert hm_rust.is_archived("index-s1080p") is False
     assert hm_rust.get_archive_count() == hm_py.get_archive_count() == 2
-    assert "generic " not in archive_a.read_text(encoding="utf-8")
+    assert archive_a.read_text(encoding="utf-8") == payload
 
     hm_rust.clear_archive()
     assert hm_rust.is_archived("dQw4w9WgXcQ") is False
@@ -270,7 +278,7 @@ def test_archive_loader_and_progress_line_parser_parity(tmp_path: Path):
     assert kind == "progress" and pct == pytest.approx(88.2) and extra == "8/9"
 
 
-def test_hls_turbo_engine_end_to_end_and_encrypted_fallback(tmp_path: Path):
+def test_hls_turbo_engine_end_to_end_and_encrypted_fallback(tmp_path: Path, fake_remux):
     class _HlsHandler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
@@ -388,14 +396,12 @@ def test_hls_turbo_engine_end_to_end_and_encrypted_fallback(tmp_path: Path):
         assert is_hls_turbo_candidate(job, cfg) is True
 
         prog_frags = []
-        with patch("ytdlp_workstation.engine.hls_turbo.subprocess.run") as mock_ff:
-            mock_ff.return_value = MagicMock(returncode=1)  # preserve raw assembled stream for byte check
-            ok = run_hls_turbo_download(
-                job,
-                cfg,
-                on_progress=lambda j: prog_frags.append(j.fragment_str),
-                concurrency=4,
-            )
+        ok = run_hls_turbo_download(
+            job,
+            cfg,
+            on_progress=lambda j: prog_frags.append(j.fragment_str),
+            concurrency=4,
+        )
 
         assert ok is True
         assert job.status == "COMPLETED"
@@ -436,7 +442,7 @@ def test_cli_rust_command_and_completion(capsys):
     handle_user_command("rust status", qm, state=state)
     out_status = capsys.readouterr().out
     assert "NATIVE RUST ACCELERATION ENGINE" in out_status
-    assert "0.2.0" in out_status
+    assert "0.3.0" in out_status
 
     cmd_rust("rust bench", state=state)
     out_bench = capsys.readouterr().out
@@ -450,3 +456,114 @@ def test_cli_rust_command_and_completion(capsys):
         assert is_rust_enabled() is True
     finally:
         set_rust_enabled(True)
+
+
+def test_v030_archive_tail_sync_sniffer_all_webhook_and_hls_codec(tmp_path: Path):
+    # 1. Incremental archive tail sync
+    arch_file = tmp_path / "archive_sync.txt"
+    arch_file.write_text("youtube init001\n", encoding="utf-8")
+    hm = HistoryManager(history_file=tmp_path / "hsync.json", archive_file=arch_file)
+    assert hm.is_archived("init001") is True
+    assert hm.is_archived("ext_added_77") is False
+    with open(arch_file, "a", encoding="utf-8") as af:
+        af.write("youtube ext_added_77\n")
+    assert hm.is_archived("ext_added_77") is True
+
+    # 2. Live HTTP server for sniff_webpage_all, http_post_json webhook, and HLS discontinuity/codec
+    received_hooks = []
+
+    class _V030Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            port = self.server.server_port
+            if self.path == "/multi":
+                body = (
+                    b"<html><head><title>Multi Stream</title>"
+                    b'<meta property="og:video" content="https://cdn.example/bad.php?id=99" />'
+                    b'<meta property="og:video" content="https://cdn.example/stream1.mp4" />'
+                    b"</head><body>"
+                    b'<video><source src="/local2.m3u8" /></video>'
+                    b"</body></html>"
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/disc.m3u8":
+                body = b"#EXTM3U\n#EXTINF:4.0,\n/s1.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:4.0,\n/s2.ts\n#EXT-X-ENDLIST\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/codec_master.m3u8":
+                body = (
+                    "#EXTM3U\n"
+                    '#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080,CODECS="av01.0.08M.08"\n'
+                    f"http://127.0.0.1:{port}/av1_done.m3u8\n"
+                    '#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,CODECS="avc1.640028"\n'
+                    f"http://127.0.0.1:{port}/h264_done.m3u8\n"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path in ("/av1_done.m3u8", "/h264_done.m3u8"):
+                body = b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\n/seg.bin\n#EXT-X-ENDLIST\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/seg.bin":
+                self.send_response(200)
+                self.send_header("Content-Length", "4")
+                self.end_headers()
+                self.wfile.write(b"DATA")
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(ln).decode("utf-8"))
+            received_hooks.append(body)
+            self.send_response(204)
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _V030Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        # sniff_web_media uses sniff_webpage_all and filters out .php?id=99
+        streams = sniff_web_media(f"http://127.0.0.1:{port}/multi", timeout=4.0)
+        assert len(streams) == 2
+        assert streams[0].media_url == "https://cdn.example/stream1.mp4"
+        assert streams[1].media_url == f"http://127.0.0.1:{port}/local2.m3u8"
+
+        # http_post_json webhook dispatch
+        dispatcher = WebhookDispatcher(timeout=4.0)
+        ev = AppEvent(event_type=EventType.JOB_FINISHED, data={"title": "Rust Webhook Test"})
+        assert dispatcher.dispatch_payload(f"http://127.0.0.1:{port}/hook", ev) is True
+        assert received_hooks and received_hooks[0]["data"]["title"] == "Rust Webhook Test"
+
+        # Discontinuity HLS falls back cleanly to yt-dlp (returns None)
+        disc_cfg = {"preset": 1, "download_dir": str(tmp_path), "rust_hls_turbo": True,
+                    "subtitles_mode": "off", "sponsorblock": False, "speed_limit": "none",
+                    "browser_cookies": "none", "cookies_file": "none"}
+        assert run_hls_turbo_download(DownloadJob(url=f"http://127.0.0.1:{port}/disc.m3u8"), disc_cfg) is None
+
+        # Codec preference parsed from master manifest
+        m_obj = parse_m3u8_playlist(
+            '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080,CODECS="av01.0"\na.m3u8\n',
+            f"http://127.0.0.1:{port}/",
+        )
+        assert m_obj is not None and m_obj.is_master and m_obj.variants[0].codecs == "av01.0"
+    finally:
+        srv.shutdown()
+        srv.server_close()

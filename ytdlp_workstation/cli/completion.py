@@ -29,6 +29,7 @@ TOP_LEVEL_COMMANDS: List[str] = [
     "cancel",
     "clearqueue",
     "workers",
+    "fragments",
     "settings",
     "preset",
     "history",
@@ -88,15 +89,14 @@ TOP_LEVEL_COMMANDS: List[str] = [
     "m4a",
     "wav",
     "best",
-    "worst",
 ]
 
 # Static subcommand completions
 SUBCOMMAND_MAP: Dict[str, List[str]] = {
     "help": ["downloads", "audio", "streaming", "settings", "queue", "watermark", "automation"],
     "history": ["clear"],
-    "archive": ["clear", "check"],
-    "codec": ["auto", "avc", "hevc", "av01", "vp9"],
+    "archive": ["toggle", "clear"],
+    "codec": ["auto", "compat", "quality"],
     "clean": ["delogo", "crop"],
     "sub": ["list", "add", "remove", "toggle", "check"],
     "webhook": ["list", "add", "remove", "test"],
@@ -300,4 +300,6 @@ class CompletionEngine:
         new_line = line[:session.word_start] + replacement + line[session.word_end:]
         new_cursor = session.word_start + len(replacement)
         session.word_end = new_cursor
+        if len(session.candidates) == 1:
+            self.session = None
         return list(new_line), new_cursor, True

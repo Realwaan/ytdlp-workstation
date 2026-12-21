@@ -1,0 +1,841 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>YT-DLP Workstation Pro | Dashboard</title>
+  <meta name="description" content="High-performance media workstation download manager, queue controller, and real-time telemetry dashboard.">
+  <style>
+    :root {
+      --bg-dark: #070913;
+      --bg-surface: rgba(18, 23, 38, 0.72);
+      --bg-card: rgba(26, 33, 56, 0.65);
+      --bg-input: rgba(13, 17, 28, 0.85);
+      --border-glass: rgba(255, 255, 255, 0.08);
+      --border-focus: rgba(16, 185, 129, 0.45);
+      --accent-emerald: #10b981;
+      --accent-cyan: #06b6d4;
+      --accent-violet: #8b5cf6;
+      --accent-rose: #f43f5e;
+      --accent-amber: #f59e0b;
+      --text-main: #f8fafc;
+      --text-muted: #94a3b8;
+      --text-subtle: #64748b;
+      --radius-sm: 8px;
+      --radius-md: 14px;
+      --radius-lg: 20px;
+      --shadow-glow: 0 0 25px rgba(16, 185, 129, 0.18);
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    }
+
+    body {
+      background-color: var(--bg-dark);
+      background-image:
+        radial-gradient(circle at 15% 15%, rgba(16, 185, 129, 0.08) 0%, transparent 40%),
+        radial-gradient(circle at 85% 80%, rgba(6, 182, 212, 0.08) 0%, transparent 40%),
+        radial-gradient(circle at 50% 50%, rgba(139, 92, 246, 0.04) 0%, transparent 60%);
+      background-attachment: fixed;
+      color: var(--text-main);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* Layout Header */
+    header {
+      background: rgba(11, 15, 26, 0.8);
+      backdrop-filter: blur(20px);
+      -webkit-backdrop-filter: blur(20px);
+      border-bottom: 1px solid var(--border-glass);
+      position: sticky;
+      top: 0;
+      z-index: 100;
+      padding: 0.85rem 2rem;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.85rem;
+    }
+
+    .brand-logo {
+      width: 40px;
+      height: 40px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, #10b981 0%, #06b6d4 100%);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 800;
+      font-size: 1.25rem;
+      color: #041019;
+      box-shadow: 0 4px 15px rgba(16, 185, 129, 0.35);
+    }
+
+    .brand-title h1 {
+      font-size: 1.15rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      background: linear-gradient(to right, #ffffff, #94a3b8);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+
+    .brand-title p {
+      font-size: 0.72rem;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      font-weight: 600;
+    }
+
+    .telemetry-badges {
+      display: flex;
+      align-items: center;
+      gap: 1rem;
+    }
+
+    .badge-pill {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-glass);
+      border-radius: 30px;
+      padding: 0.35rem 0.85rem;
+      font-size: 0.8rem;
+      font-weight: 500;
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      backdrop-filter: blur(10px);
+    }
+
+    .live-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background-color: var(--accent-emerald);
+      box-shadow: 0 0 10px var(--accent-emerald);
+      animation: pulse 2s infinite ease-in-out;
+    }
+
+    @keyframes pulse {
+      0% { opacity: 0.5; transform: scale(0.9); }
+      50% { opacity: 1; transform: scale(1.15); }
+      100% { opacity: 0.5; transform: scale(0.9); }
+    }
+
+    /* Main Container */
+    main {
+      flex: 1;
+      max-width: 1200px;
+      width: 100%;
+      margin: 0 auto;
+      padding: 2rem;
+      display: flex;
+      flex-direction: column;
+      gap: 2rem;
+    }
+
+    /* Action Card - New Download */
+    .hero-card {
+      background: var(--bg-surface);
+      backdrop-filter: blur(24px);
+      -webkit-backdrop-filter: blur(24px);
+      border: 1px solid var(--border-glass);
+      border-radius: var(--radius-lg);
+      padding: 1.75rem 2rem;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.4);
+      position: relative;
+      overflow: hidden;
+    }
+
+    .hero-card::before {
+      content: '';
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 2px;
+      background: linear-gradient(90deg, #10b981, #06b6d4, #8b5cf6);
+    }
+
+    .card-title {
+      font-size: 1.25rem;
+      font-weight: 700;
+      margin-bottom: 1.25rem;
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    .input-row {
+      display: flex;
+      gap: 0.75rem;
+      margin-bottom: 1.25rem;
+    }
+
+    .input-row input {
+      flex: 1;
+      background: var(--bg-input);
+      border: 1px solid var(--border-glass);
+      border-radius: var(--radius-md);
+      padding: 0.85rem 1.25rem;
+      font-size: 0.95rem;
+      color: var(--text-main);
+      outline: none;
+      transition: all 0.2s ease;
+    }
+
+    .input-row input:focus {
+      border-color: var(--accent-emerald);
+      box-shadow: 0 0 15px rgba(16, 185, 129, 0.2);
+    }
+
+    .btn-submit {
+      background: linear-gradient(135deg, #10b981 0%, #059669 100%);
+      color: #ffffff;
+      border: none;
+      border-radius: var(--radius-md);
+      padding: 0 1.75rem;
+      font-size: 0.95rem;
+      font-weight: 600;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      transition: all 0.2s ease;
+      box-shadow: 0 4px 15px rgba(16, 185, 129, 0.3);
+    }
+
+    .btn-submit:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 6px 20px rgba(16, 185, 129, 0.4);
+    }
+
+    .btn-submit:active {
+      transform: translateY(0);
+    }
+
+    .presets-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.6rem;
+      align-items: center;
+    }
+
+    .preset-label {
+      font-size: 0.85rem;
+      color: var(--text-muted);
+      font-weight: 500;
+      margin-right: 0.5rem;
+    }
+
+    .preset-chip {
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid var(--border-glass);
+      border-radius: 20px;
+      padding: 0.4rem 0.9rem;
+      font-size: 0.8rem;
+      font-weight: 500;
+      color: var(--text-muted);
+      cursor: pointer;
+      transition: all 0.2s ease;
+    }
+
+    .preset-chip:hover {
+      background: rgba(255, 255, 255, 0.09);
+      color: var(--text-main);
+    }
+
+    .preset-chip.active {
+      background: rgba(16, 185, 129, 0.15);
+      border-color: var(--accent-emerald);
+      color: var(--accent-emerald);
+      font-weight: 600;
+    }
+
+    /* Section Panels */
+    .panel {
+      background: var(--bg-surface);
+      backdrop-filter: blur(24px);
+      -webkit-backdrop-filter: blur(24px);
+      border: 1px solid var(--border-glass);
+      border-radius: var(--radius-lg);
+      padding: 1.5rem;
+    }
+
+    .panel-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 1.25rem;
+    }
+
+    .panel-header h2 {
+      font-size: 1.1rem;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+    }
+
+    .count-tag {
+      background: rgba(255, 255, 255, 0.06);
+      border-radius: 12px;
+      padding: 0.15rem 0.6rem;
+      font-size: 0.75rem;
+      font-weight: 700;
+      color: var(--accent-cyan);
+    }
+
+    /* Active Downloads Cards */
+    .downloads-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 1rem;
+    }
+
+    .download-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border-glass);
+      border-radius: var(--radius-md);
+      padding: 1.25rem 1.5rem;
+      transition: border-color 0.2s ease;
+      position: relative;
+    }
+
+    .download-card:hover {
+      border-color: rgba(6, 182, 212, 0.3);
+    }
+
+    .card-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      margin-bottom: 0.75rem;
+    }
+
+    .media-info {
+      flex: 1;
+      padding-right: 1.5rem;
+    }
+
+    .media-title {
+      font-size: 1rem;
+      font-weight: 600;
+      margin-bottom: 0.25rem;
+      word-break: break-all;
+    }
+
+    .media-meta {
+      font-size: 0.8rem;
+      color: var(--text-muted);
+      display: flex;
+      gap: 1rem;
+    }
+
+    .btn-cancel {
+      background: rgba(244, 63, 94, 0.12);
+      border: 1px solid rgba(244, 63, 94, 0.25);
+      color: var(--accent-rose);
+      border-radius: var(--radius-sm);
+      padding: 0.35rem 0.75rem;
+      font-size: 0.75rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.2s ease;
+    }
+
+    .btn-cancel:hover {
+      background: var(--accent-rose);
+      color: #ffffff;
+    }
+
+    /* Progress Bar */
+    .progress-track {
+      background: rgba(0, 0, 0, 0.4);
+      height: 8px;
+      border-radius: 4px;
+      overflow: hidden;
+      margin-bottom: 0.6rem;
+      position: relative;
+    }
+
+    .progress-fill {
+      background: linear-gradient(90deg, #10b981, #06b6d4);
+      height: 100%;
+      border-radius: 4px;
+      width: 0%;
+      transition: width 0.3s ease;
+      box-shadow: 0 0 10px rgba(6, 182, 212, 0.5);
+    }
+
+    .card-bottom-stats {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.82rem;
+      font-family: 'JetBrains Mono', monospace;
+      color: var(--text-muted);
+    }
+
+    .speed-tag {
+      color: var(--accent-emerald);
+      font-weight: 600;
+    }
+
+    /* History Table */
+    .table-container {
+      overflow-x: auto;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      text-align: left;
+    }
+
+    th {
+      padding: 0.75rem 1rem;
+      font-size: 0.75rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-subtle);
+      border-bottom: 1px solid var(--border-glass);
+      font-weight: 600;
+    }
+
+    td {
+      padding: 0.9rem 1rem;
+      font-size: 0.85rem;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+      color: var(--text-muted);
+    }
+
+    tr:hover td {
+      background: rgba(255, 255, 255, 0.02);
+      color: var(--text-main);
+    }
+
+    .status-badge {
+      display: inline-block;
+      padding: 0.2rem 0.55rem;
+      border-radius: 12px;
+      font-size: 0.72rem;
+      font-weight: 600;
+      text-transform: uppercase;
+    }
+
+    .status-completed {
+      background: rgba(16, 185, 129, 0.15);
+      color: var(--accent-emerald);
+    }
+
+    .status-failed {
+      background: rgba(244, 63, 94, 0.15);
+      color: var(--accent-rose);
+    }
+
+    .status-cancelled { background: #94a3b820; color: #cbd5e1; }
+    .failure-reason {
+      display: block;
+      margin-top: .35rem;
+      font-size: .8rem;
+      line-height: 1.5;
+      overflow-wrap: anywhere;
+      color: #fda4af;
+    }
+
+    .btn-retry {
+      cursor: pointer;
+      margin-top: .5rem;
+      padding: .4rem .75rem;
+      border-radius: var(--radius-sm);
+      background: rgba(6, 182, 212, .1);
+      border: 1px solid rgba(6, 182, 212, .35);
+      color: #67e8f9;
+      font-weight: 600;
+    }
+
+    .btn-retry:hover { background: rgba(6, 182, 212, .2); }
+    button:disabled { opacity: .65; cursor: wait; }
+    button:focus-visible { outline: 2px solid #67e8f9; outline-offset: 3px; }
+    #badge-status.offline .live-dot { background: var(--accent-rose); animation: none; box-shadow: none; }
+    #notice:not(:empty) {
+      position: fixed;
+      left: 50%;
+      bottom: 1.5rem;
+      transform: translateX(-50%);
+      width: max-content;
+      max-width: 90vw;
+      padding: .8rem 1.2rem;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border-focus);
+      background: #131c2c;
+      box-shadow: 0 8px 24px #0005;
+      z-index: 101;
+    }
+
+    #notice.error { color: #fda4af; border-color: var(--accent-rose); }
+    td:nth-child(2) { overflow-wrap: anywhere; min-width: 12rem; }
+    .input-row input, .media-info, .download-card { min-width: 0; }
+    .media-meta, .card-bottom-stats { flex-wrap: wrap; }
+    @media (max-width: 860px) {
+      header { position: static; flex-wrap: wrap; gap: .8rem; padding: 1rem; }
+      .telemetry-badges { flex-wrap: wrap; gap: .5rem; }
+      main { padding: 1rem; gap: 1rem; }
+      .hero-card, .panel, .download-card { padding: 1rem; }
+      .input-row { flex-direction: column; }
+      .btn-submit { padding: .85rem; justify-content: center; }
+      .panel-header h2 { font-size: 1rem; }
+    }
+
+    .empty-state {
+      padding: 2.5rem;
+      text-align: center;
+      color: var(--text-subtle);
+      font-size: 0.9rem;
+    }
+
+    footer {
+      text-align: center;
+      padding: 1.5rem;
+      color: var(--text-subtle);
+      font-size: 0.8rem;
+      border-top: 1px solid var(--border-glass);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="brand-logo">⚡</div>
+      <div class="brand-title">
+        <h1>YT-DLP WORKSTATION PRO</h1>
+        <p>Studio Engine Telemetry v2.1</p>
+      </div>
+    </div>
+    <div class="telemetry-badges">
+      <div class="badge-pill" id="badge-disk">
+        <span>💾 Free Disk:</span>
+        <strong id="disk-space">-- GB</strong>
+      </div>
+      <div class="badge-pill" id="badge-workers">
+        <span>⚙️ Concurrency:</span>
+        <strong id="worker-count">--</strong>
+      </div>
+      <div class="badge-pill" id="badge-rust">
+        <span>🦀 Engine:</span>
+        <strong id="rust-status">--</strong>
+      </div>
+      <div class="badge-pill" id="badge-status">
+        <div class="live-dot"></div>
+        <span>Connecting</span>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero / Enqueue Form -->
+    <section class="hero-card">
+      <div class="card-title">🚀 Instant Media Extraction</div>
+      <form class="input-row" id="download-form">
+        <input type="text" id="input-url" aria-label="Media URL" required placeholder="Paste YouTube, TikTok, Spotify, Instagram, or m3u8 stream URL..." autocomplete="off">
+        <button class="btn-submit" id="btn-download" type="submit">
+          <span>Download</span>
+        </button>
+      </form>
+      <div class="presets-row">
+        <span class="preset-label">Format Preset:</span>
+        <button type="button" class="preset-chip active" aria-pressed="true" data-id="1" onclick="selectPreset(1, this)">Best 4K/8K (MP4)</button>
+        <button type="button" class="preset-chip" aria-pressed="false" data-id="3" onclick="selectPreset(3, this)">1080p Full HD</button>
+        <button type="button" class="preset-chip" aria-pressed="false" data-id="4" onclick="selectPreset(4, this)">720p HD</button>
+        <button type="button" class="preset-chip" aria-pressed="false" data-id="7" onclick="selectPreset(7, this)">320k MP3 Audio</button>
+        <button type="button" class="preset-chip" aria-pressed="false" data-id="9" onclick="selectPreset(9, this)">Lossless FLAC</button>
+        <button type="button" class="preset-chip" aria-pressed="false" data-id="12" onclick="selectPreset(12, this)">MKV (All Subs)</button>
+      </div>
+    </section>
+
+    <!-- Active Downloads -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2>⚡ Active Downloads <span class="count-tag" id="active-count">0</span></h2>
+      </div>
+      <div class="downloads-grid" id="active-downloads-container">
+        <div class="empty-state">No downloads currently active. Queue is idle.</div>
+      </div>
+    </section>
+
+    <!-- Queued Downloads -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2>⏳ Waiting in Queue <span class="count-tag" id="queue-count">0</span></h2>
+      </div>
+      <div class="downloads-grid" id="queued-downloads-container">
+        <div class="empty-state">Queue is currently empty.</div>
+      </div>
+    </section>
+
+    <!-- Completed History -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2>📜 Recent downloads <span class="count-tag" id="history-count">0</span></h2>
+      </div>
+      <div class="table-container">
+        <table id="history-table">
+          <thead>
+            <tr>
+              <th>Status</th>
+              <th>Title / File</th>
+              <th>Preset</th>
+              <th>Size</th>
+              <th>Duration</th>
+            </tr>
+          </thead>
+          <tbody id="history-body">
+            <tr>
+              <td colspan="5" class="empty-state">Loading history...</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    YT-DLP Workstation Pro &bull; Local dashboard &bull; Port <span id="port"></span>
+  </footer>
+
+  <div id="notice" role="status" aria-live="polite"></div>
+  <script>
+    document.getElementById('port').textContent = location.port;
+    document.getElementById('download-form').addEventListener('submit', event => {
+      event.preventDefault();
+      submitDownload();
+    });
+    let noticeTimer;
+    function notify(message, error = false) {
+      const notice = document.getElementById('notice');
+      notice.classList.toggle('error', error);
+      notice.textContent = message;
+      clearTimeout(noticeTimer);
+      noticeTimer = setTimeout(() => { notice.textContent = ''; }, 4500);
+    }
+
+    async function post(action, body) {
+      const response = await fetch('/api/' + action, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(body)
+      });
+      const data = await response.json();
+      if (!response.ok || !data.success) throw new Error(data.error || 'Job is no longer in the queue.');
+      return data;
+    }
+
+    let selectedPresetId = 1;
+
+    function selectPreset(id, el) {
+      selectedPresetId = id;
+      document.querySelectorAll('.preset-chip').forEach(c => {
+        c.classList.toggle('active', c === el);
+        c.setAttribute('aria-pressed', String(c === el));
+      });
+    }
+
+    async function submitDownload() {
+      const input = document.getElementById('input-url');
+      const url = input.value.trim();
+      const btn = document.getElementById('btn-download');
+      if (!url || btn.disabled) return;
+      btn.textContent = 'Queuing...';
+      btn.disabled = true;
+      try {
+        await post('download', {url, preset: selectedPresetId});
+        if (input.value.trim() === url) input.value = '';
+        notify('Download queued.');
+        pollStatus();
+      } catch (err) {
+        notify(err.message, true);
+      } finally {
+        btn.textContent = 'Download';
+        btn.disabled = false;
+      }
+    }
+
+    document.querySelector('main').addEventListener('click', async event => {
+      const button = event.target.closest('button[data-action]');
+      if (!button || button.disabled) return;
+      const {action, jobId} = button.dataset;
+      button.disabled = true;
+      try {
+        await post(action, {job_id: jobId});
+        notify(action === 'retry' ? 'Retry queued with saved settings.' : 'Cancellation requested.');
+      } catch (err) {
+        notify(err.message, true);
+      } finally {
+        button.disabled = false;
+        pollStatus();
+      }
+    });
+
+    let polling = false;
+    let refreshRequested = false;
+    let pollTimer;
+    let lastHistory;
+    async function pollStatus() {
+      if (polling) {
+        refreshRequested = true;
+        return;
+      }
+      clearTimeout(pollTimer);
+      polling = true;
+      const badge = document.getElementById('badge-status');
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 5000);
+      try {
+        const resp = await fetch('/api/status', {signal: controller.signal});
+        if (!resp.ok) throw new Error('Status unavailable');
+        const data = await resp.json();
+        renderDashboard(data);
+        badge.classList.remove('offline');
+        badge.querySelector('span').textContent = data.system.paused ? 'Queue paused' : 'Online';
+      } catch (e) {
+        badge.classList.add('offline');
+        badge.querySelector('span').textContent = 'Reconnecting';
+      } finally {
+        clearTimeout(timeout);
+        polling = false;
+        pollTimer = setTimeout(pollStatus, refreshRequested ? 0 : document.hidden ? 5000 : 1000);
+        refreshRequested = false;
+      }
+    }
+
+    function renderDashboard(data) {
+      // Update system telemetry
+      if (data.system) {
+        document.getElementById('disk-space').innerText = data.system.free_disk_gb + ' GB';
+        document.getElementById('worker-count').innerText = data.system.max_workers;
+        const rustEl = document.getElementById('rust-status');
+        if (rustEl) {
+          rustEl.innerText = data.system.rust_core ? ('Rust v' + (data.system.rust_version || '0.3')) : 'Python';
+        }
+      }
+
+      // Update Active Downloads
+      const activeEl = document.getElementById('active-downloads-container');
+      const activeJobs = data.active || [];
+      document.getElementById('active-count').innerText = activeJobs.length;
+
+      if (activeJobs.length === 0) {
+        activeEl.innerHTML = '<div class="empty-state">No downloads currently active. Queue is idle.</div>';
+      } else {
+        activeEl.innerHTML = activeJobs.map(job => `
+          <div class="download-card" id="card-${escapeHtml(job.id)}">
+            <div class="card-top">
+              <div class="media-info">
+                <div class="media-title">${escapeHtml(job.title || job.url)}</div>
+                <div class="media-meta">
+                  <span>Preset: ${escapeHtml(job.preset_name || 'Standard')}</span>
+                  <span>${escapeHtml(job.status || "Downloading")} &bull; ${escapeHtml(job.id)}</span>
+                </div>
+              </div>
+              <button class="btn-cancel" data-action="cancel" data-job-id="${escapeHtml(job.id)}">Cancel</button>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill" style="width: ${Math.min(100, Math.max(0, job.progress))}%"></div>
+            </div>
+            <div class="card-bottom-stats">
+              <span>${job.progress.toFixed(1)}% &bull; ${escapeHtml(job.downloaded_str || '0 MB')} / ${escapeHtml(job.total_str || 'Unknown')}</span>
+              <span class="speed-tag">⚡ ${escapeHtml(job.speed_str || '0 KB/s')} ${job.eta_str ? '&bull; ETA: ' + escapeHtml(job.eta_str) : ''}</span>
+            </div>
+          </div>
+        `).join('');
+      }
+
+      // Update Queued Downloads
+      const queueEl = document.getElementById('queued-downloads-container');
+      const queuedJobs = data.queued || [];
+      document.getElementById('queue-count').innerText = queuedJobs.length;
+
+      if (queuedJobs.length === 0) {
+        queueEl.innerHTML = '<div class="empty-state">Queue is currently empty.</div>';
+      } else {
+        queueEl.innerHTML = queuedJobs.map((job, idx) => `
+          <div class="download-card">
+            <div class="card-top">
+              <div class="media-info">
+                <div class="media-title">#${idx + 1} - ${escapeHtml(job.title || job.url)}</div>
+                <div class="media-meta">
+                  <span>Preset: ${escapeHtml(job.preset_name || 'Standard')}</span>
+                </div>
+              </div>
+              <button class="btn-cancel" data-action="cancel" data-job-id="${escapeHtml(job.id)}">Remove</button>
+            </div>
+          </div>
+        `).join('');
+      }
+
+      // Update History Table
+      const historyBody = document.getElementById('history-body');
+      const historyItems = data.history || [];
+      document.getElementById('history-count').innerText = historyItems.length;
+
+      // Preserve focus and selections while the same history is on screen.
+      const signature = JSON.stringify(historyItems);
+      if (signature === lastHistory) return;
+      lastHistory = signature;
+      if (historyItems.length === 0) {
+        historyBody.innerHTML = '<tr><td colspan="5" class="empty-state">No downloads recorded yet.</td></tr>';
+      } else {
+        historyBody.innerHTML = historyItems.map(item => {
+          const st = String(item.status || '').toLowerCase();
+          const isOk = st === 'success' || st === 'completed' || st === 'skipped';
+          const cancelled = st === 'cancelled' || st === 'canceled';
+          const retryable = (cancelled || st === 'failed') && item.id && item.url;
+          const presetVal = item.preset || item.preset_name || 'Standard';
+          const sizeVal = item.size || item.file_size || '--';
+          const durVal = item.duration || (item.duration_sec ? item.duration_sec + 's' : '--');
+          return `
+          <tr>
+            <td>
+              <span class="status-badge ${isOk ? 'status-completed' : cancelled ? 'status-cancelled' : 'status-failed'}">
+                ${escapeHtml(item.status || '')}
+              </span>
+            </td>
+            <td>
+              <strong>${escapeHtml(item.title || item.url)}</strong>
+              ${item.error ? `<span class="failure-reason">${escapeHtml(item.error)}</span>` : ''}
+              ${retryable ? `<button class="btn-retry" data-action="retry" data-job-id="${escapeHtml(item.id)}"
+                ${item.retrying ? 'disabled' : ''}>${item.retrying ? 'Retry queued' : 'Retry'}</button>` : ''}
+            </td>
+            <td>${escapeHtml(presetVal)}</td>
+            <td>${escapeHtml(sizeVal)}</td>
+            <td>${escapeHtml(durVal)}</td>
+          </tr>`;
+        }).join('');
+      }
+    }
+
+    function escapeHtml(text) {
+      if (!text) return '';
+      return String(text)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) pollStatus(); });
+    pollStatus();
+  </script>
+</body>
+</html>

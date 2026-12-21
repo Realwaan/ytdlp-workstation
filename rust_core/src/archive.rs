@@ -1,9 +1,9 @@
 use pyo3::prelude::*;
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
 /// Fast non-cryptographic 64-bit FxHasher (used by rustc internally for symbol tables).
@@ -85,15 +85,17 @@ struct ArchiveInner {
     entry_spans: Vec<(u32, u32)>,
     entry_map: FastU64Map<SpanBucket>,
     id_map: FastU64Map<SpanBucket>,
+    synced_len: u64,
 }
 
 impl ArchiveInner {
-    fn with_capacity(arena_bytes: Vec<u8>, est_items: usize) -> Self {
+    fn with_capacity(arena_bytes: Vec<u8>, est_items: usize, synced_len: u64) -> Self {
         Self {
             arena: arena_bytes,
             entry_spans: Vec::with_capacity(est_items),
             entry_map: HashMap::with_capacity_and_hasher(est_items, BuildHasherDefault::default()),
             id_map: HashMap::with_capacity_and_hasher(est_items, BuildHasherDefault::default()),
+            synced_len,
         }
     }
 
@@ -170,6 +172,7 @@ impl ArchiveInner {
 /// Loads `archive.txt` into a single contiguous byte arena and indexes `(start, end)` spans via 64-bit FxHash.
 #[pyclass]
 pub struct RustArchiveIndex {
+    path: PathBuf,
     inner: RwLock<ArchiveInner>,
     pub had_generic: bool,
 }
@@ -180,6 +183,12 @@ impl RustArchiveIndex {
     #[pyo3(signature = (file_path, rewrite_if_generic=true))]
     pub fn new(py: Python<'_>, file_path: &str, rewrite_if_generic: bool) -> Self {
         py.allow_threads(|| Self::load_native(Path::new(file_path), rewrite_if_generic))
+    }
+
+    /// Incrementally index any new lines appended to `archive.txt` externally (e.g. by `yt-dlp`).
+    /// Returns the count of newly indexed entries (`0` if file length has not changed).
+    pub fn sync_from_disk(&self, py: Python<'_>) -> usize {
+        py.allow_threads(|| self.sync_from_disk_native())
     }
 
     /// Check if `video_id` exists in the archive (`O(1)` exact match).
@@ -227,6 +236,7 @@ impl RustArchiveIndex {
             guard.entry_spans.clear();
             guard.entry_map.clear();
             guard.id_map.clear();
+            guard.synced_len = 0;
         }
     }
 
@@ -267,12 +277,97 @@ fn trim_ascii_range(buf: &[u8], mut start: usize, mut end: usize) -> (usize, usi
 }
 
 impl RustArchiveIndex {
+    pub fn sync_from_disk_native(&self) -> usize {
+        let disk_len = match fs::metadata(&self.path) {
+            Ok(m) => m.len(),
+            Err(_) => return 0,
+        };
+        if let Ok(rg) = self.inner.read() {
+            if disk_len == rg.synced_len {
+                return 0;
+            }
+        }
+        let mut guard = match self.inner.write() {
+            Ok(g) => g,
+            Err(_) => return 0,
+        };
+        if disk_len == guard.synced_len {
+            return 0;
+        }
+        if disk_len < guard.synced_len {
+            guard.arena.clear();
+            guard.entry_spans.clear();
+            guard.entry_map.clear();
+            guard.id_map.clear();
+            guard.synced_len = 0;
+        }
+
+        let read_offset = guard.synced_len;
+        let mut f = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(_) => return 0,
+        };
+        if f.seek(SeekFrom::Start(read_offset)).is_err() {
+            return 0;
+        }
+        let delta_cap = (disk_len - read_offset) as usize;
+        let mut tail = Vec::with_capacity(delta_cap);
+        if f.read_to_end(&mut tail).is_err() {
+            return 0;
+        }
+        // A concurrent writer may still be appending the last line.
+        let Some(end) = memchr::memrchr(b'\n', &tail) else {
+            return 0;
+        };
+        tail.truncate(end + 1);
+        guard.synced_len = read_offset + tail.len() as u64;
+        if tail.is_empty() {
+            return 0;
+        }
+
+        let base_off = guard.arena.len();
+        guard.arena.extend_from_slice(&tail);
+        let total_arena = guard.arena.len();
+        let mut line_start = base_off;
+        let mut added = 0usize;
+
+        while line_start < total_arena {
+            let line_end = match memchr::memchr(b'\n', &guard.arena[line_start..]) {
+                Some(off) => line_start + off,
+                None => total_arena,
+            };
+            let (s, e) = trim_ascii_range(&guard.arena, line_start, line_end);
+            line_start = line_end + 1;
+            if s >= e || guard.arena[s] == b'#' {
+                continue;
+            }
+            if e - s >= 8 && &guard.arena[s..s + 8] == b"generic " {
+                continue;
+            }
+            let (id_s, id_e) = match memchr::memchr2(b' ', b'\t', &guard.arena[s..e]) {
+                Some(ws_off) => {
+                    let mut p = s + ws_off + 1;
+                    while p < e && guard.arena[p].is_ascii_whitespace() {
+                        p += 1;
+                    }
+                    if p < e { (p, e) } else { (s, e) }
+                }
+                None => (s, e),
+            };
+            if guard.insert_span(s as u32, e as u32, id_s as u32, id_e as u32) {
+                added += 1;
+            }
+        }
+        added
+    }
+
     pub fn load_native(path: &Path, rewrite_if_generic: bool) -> Self {
         let raw_bytes = match fs::read(path) {
             Ok(b) => b,
             Err(_) => {
                 return Self {
-                    inner: RwLock::new(ArchiveInner::with_capacity(Vec::new(), 0)),
+                    path: path.to_path_buf(),
+                    inner: RwLock::new(ArchiveInner::with_capacity(Vec::new(), 0, 0)),
                     had_generic: false,
                 }
             }
@@ -345,12 +440,20 @@ impl RustArchiveIndex {
             }
         }
 
+        let final_disk_len = if had_generic && rewrite_if_generic {
+            fs::metadata(path).map(|m| m.len()).unwrap_or(len as u64)
+        } else {
+            len as u64
+        };
+
         Self {
+            path: path.to_path_buf(),
             inner: RwLock::new(ArchiveInner {
                 arena: raw_bytes,
                 entry_spans,
                 entry_map,
                 id_map,
+                synced_len: final_disk_len,
             }),
             had_generic,
         }
@@ -434,5 +537,18 @@ mod tests {
         let rewritten = fs::read_to_string(tmp.path()).unwrap();
         assert!(!rewritten.contains("generic "));
         assert!(rewritten.contains("youtube dQw4w9WgXcQ"));
+
+        // Verify incremental O(delta_bytes) disk sync when external yt-dlp appends new lines
+        let mut f = fs::OpenOptions::new().append(true).open(tmp.path()).unwrap();
+        writeln!(f, "youtube ext_appended_99").unwrap();
+        writeln!(f, "twitch ext_vod_42").unwrap();
+        f.flush().unwrap();
+
+        assert!(!idx.is_archived("ext_appended_99"));
+        let newly_indexed = idx.sync_from_disk_native();
+        assert_eq!(newly_indexed, 2);
+        assert!(idx.is_archived("ext_appended_99"));
+        assert!(idx.is_archived("ext_vod_42"));
+        assert_eq!(idx.sync_from_disk_native(), 0);
     }
 }

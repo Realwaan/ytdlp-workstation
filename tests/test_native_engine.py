@@ -67,7 +67,14 @@ def test_native_download_success(tmp_path):
 
     mock_ydl = MagicMock()
     # YoutubeDL(opts) returns mock_ydl; `with mock_ydl as ydl` -> ydl = mock_ydl.__enter__().return_value
-    mock_ydl.return_value.__enter__.return_value.download.return_value = 0
+    def finish(urls):
+        path = tmp_path / "downloaded.mp4"
+        path.write_bytes(b"video")
+        hook = mock_ydl.call_args.args[0]["progress_hooks"][0]
+        hook({"status": "finished", "filename": str(path)})
+        return 0
+
+    mock_ydl.return_value.__enter__.return_value.download.side_effect = finish
 
     progress_calls = []
 

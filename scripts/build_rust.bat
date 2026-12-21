@@ -1,5 +1,5 @@
 @echo off
-setlocal
+setlocal DisableDelayedExpansion
 echo ===================================================
 echo   YT-DLP Workstation - Local Rust Core Builder
 echo ===================================================
@@ -14,21 +14,30 @@ if %ERRORLEVEL% NEQ 0 (
     exit /b 1
 )
 
-pushd "%~dp0..\rust_core"
+if not defined PYTHON_EXE set "PYTHON_EXE=python"
+pushd "%~dp0..\rust_core" || exit /b 1
 if exist dist del /q dist\ytdlp_rust_core-*.whl
 echo [*] Building optimized release wheel with Maturin...
-python -m maturin build --release --out dist
+%PYTHON_EXE% -m maturin build --locked --release --out dist
 if %ERRORLEVEL% NEQ 0 (
     popd
     echo [!] Rust extension build failed.
     exit /b 1
 )
 
+if not exist dist\ytdlp_rust_core-*.whl (
+    popd
+    exit /b 1
+)
 for %%f in (dist\ytdlp_rust_core-*.whl) do (
     echo [*] Installing %%f...
-    python -m pip install --force-reinstall --no-deps "%%f"
+    %PYTHON_EXE% -m pip install --force-reinstall --no-deps "%%f"
+    if errorlevel 1 (
+        popd
+        exit /b 1
+    )
 )
 popd
 
-python -c "from ytdlp_workstation.engine.rust_accel import HAS_RUST_CORE, RUST_CORE_VERSION; print(f'[OK] Rust Core active: {HAS_RUST_CORE} (v{RUST_CORE_VERSION})')"
+%PYTHON_EXE% -c "import ytdlp_rust_core as core; print('[Rust] Installed', core.__version__); raise SystemExit(core.__version__ != '0.3.0')"
 exit /b %ERRORLEVEL%

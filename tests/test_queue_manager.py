@@ -79,7 +79,7 @@ def test_process_job_records_skipped_when_archive_hit():
 
     entries = qm.state.history_manager.get_entries(limit=5)
     assert entries, "expected a history entry to be written"
-    assert entries[-1]["status"] == "Skipped"
+    assert entries[0]["status"] == "Skipped"
     qm.stop_requested = True
 
 
@@ -92,10 +92,11 @@ def test_process_job_success_logs_success_when_not_skipped():
     job.start_time = time.time()
     job.finish_time = time.time()
 
-    with patch("ytdlp_workstation.queue.manager.execute_download_job", return_value=True):
+    with patch.dict(qm.state.config, verify_media=False), \
+         patch("ytdlp_workstation.queue.manager.execute_download_job", return_value=True):
         qm._process_job(job)
 
     entries = qm.state.history_manager.get_entries(limit=5)
     assert entries, "expected a history entry to be written"
-    assert entries[-1]["status"] == "Success"
+    assert entries[0]["status"] == "Success"
     qm.stop_requested = True

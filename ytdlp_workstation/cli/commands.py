@@ -10,12 +10,11 @@ import subprocess
 from pathlib import Path
 from typing import Optional
 
+from ..core.retry import retry_job
 from ..core.state import DownloadJob, AppState, resolve_state
 from ..core.config import YTDLP_EXE, DEFAULT_DOWNLOAD_DIR, get_ytdlp_cli_prefix
 from ..core.presets import PRESETS, QUALITY_SHORTCUT_MAP
-from ..core.database import DB
-from ..core.webhooks import WEBHOOK_DISPATCHER
-from ..queue.subscription_scheduler import SubscriptionScheduler
+from .subscription_commands import cmd_sub, cmd_webhook
 from ..extractors.url_detector import (
     is_valid_media_url,
     extract_media_url,
@@ -44,7 +43,7 @@ from ..web.server import start_dashboard_server, get_dashboard_server
 from ..utils.system import sanitize_filename, open_file_or_folder, reveal_in_file_manager
 from ..utils.clipboard import get_clipboard_text
 from ..utils.notifications import play_sound
-from .ui import Fore, Style, print_banner
+from .ui import enqueue_with_feedback, Fore, Style, print_banner
 from .input_reader import read_single_choice, prompt_video_quality, inspect_and_pick_formats, ask_text
 
 
@@ -90,6 +89,7 @@ def enqueue_spotify_download(url: str, queue_mgr, state: Optional[AppState] = No
 
     provider = state.config.get("music_engine_provider", "ytm")
 
+    accepted = 0
     for idx, t in enumerate(tracks, 1):
         t_title = t["title"]
         t_artist = t["artist"]
@@ -120,10 +120,12 @@ def enqueue_spotify_download(url: str, queue_mgr, state: Optional[AppState] = No
             },
             spotify_thumbnail=thumbnail
         )
-        queue_mgr.enqueue(job)
+        accepted += int(enqueue_with_feedback(queue_mgr, job))
 
+    if not accepted:
+        return False
     if total > 1:
-        print(f"{Fore.GREEN}[✓] Queued {total} tracks into folder:{Style.RESET_ALL} {Fore.CYAN}{target_folder.name}{Style.RESET_ALL}\n")
+        print(f"{Fore.GREEN}[✓] Queued {accepted} tracks into folder:{Style.RESET_ALL} {Fore.CYAN}{target_folder.name}{Style.RESET_ALL}\n")
     else:
         print(f"{Fore.GREEN}[✓] Queued track for 320kbps studio download!{Style.RESET_ALL}\n")
     return True
@@ -164,7 +166,8 @@ def enqueue_media_url(url: str, queue_mgr, state: Optional[AppState] = None, ref
             return False
         job.preset_override = preset_id
         job.custom_format_str = custom_fmt
-    queue_mgr.enqueue(job)
+    if not enqueue_with_feedback(queue_mgr, job):
+        return False
     title_note = f"{Fore.LIGHTGREEN_EX}{job.display_title}{Style.RESET_ALL} — " if job.display_title else ""
     ref_note = f" {Fore.LIGHTBLACK_EX}(referer: {referer}){Style.RESET_ALL}" if referer else ""
     print(f"{Fore.GREEN}[+] Queued{Style.RESET_ALL} {Fore.CYAN}[{job.id}]{Style.RESET_ALL} {title_note}{target_url}{ref_note}\n")
@@ -225,8 +228,16 @@ def resolve_media_file_by_target(target: str, state: AppState) -> Optional[Path]
                 break
 
     if matched_entry:
+        out_p = matched_entry.get("output_path")
+        if out_p and Path(out_p).exists():
+            return Path(out_p)
         fn = matched_entry.get("saved_filename") or matched_entry.get("title")
         if fn:
+            entry_dir = matched_entry.get("target_dir")
+            if entry_dir:
+                p_entry = Path(entry_dir) / fn
+                if p_entry.exists():
+                    return p_entry
             p = download_dir / fn
             if p.exists():
                 return p
@@ -301,8 +312,7 @@ def cmd_play(raw: str, queue_mgr, state: Optional[AppState] = None):
         return
 
     provider = state.config.get("music_engine_provider", "ytm")
-    prefix = "ytmsearch1:" if provider == "ytm" else "ytsearch1:"
-    search_target = f"{prefix}{query} Audio"
+    search_target = f"ytsearch1:{query} Audio" if provider == "ytm" else f"ytsearch1:{query}"
 
     print(f"\n{Fore.GREEN}[🔍] Searching & downloading top track:{Style.RESET_ALL} {Fore.CYAN}{query}{Style.RESET_ALL}")
     job = DownloadJob(
@@ -311,7 +321,8 @@ def cmd_play(raw: str, queue_mgr, state: Optional[AppState] = None):
         force_audio=True,
         display_title=f"🎵 {query.title()}"
     )
-    queue_mgr.enqueue(job)
+    if not enqueue_with_feedback(queue_mgr, job):
+        return
     print(f"{Fore.LIGHTBLACK_EX}    Queued top match as 320kbps MP3 with album artwork.{Style.RESET_ALL}\n")
 
 
@@ -380,15 +391,12 @@ def cmd_retry(raw: str, queue_mgr, state: Optional[AppState] = None):
         print(f"\n{Fore.RED}[!] History entry does not contain a valid URL.{Style.RESET_ALL}\n")
         return
 
-    fresh_ref = auto_detect_referer(url, last_seen_website=state.last_seen_website, default_referer=state.config.get("default_stream_referer", "https://movy.sx/"))
-    title = matched.get("title")
-
-    new_job = DownloadJob(
-        url=url,
-        referer=fresh_ref,
-        display_title=title,
-    )
-    queue_mgr.enqueue(new_job)
+    new_job = retry_job(matched, state)
+    title = new_job.display_title
+    fresh_ref = new_job.referer
+    if not queue_mgr.enqueue(new_job):
+        print("Retry unavailable. Check for an active retry or a stopped queue.")
+        return
     print(f"\n{Fore.GREEN}[✓] Re-enqueued failed task #{str(matched.get('id', ''))[:8]}:{Style.RESET_ALL}")
     print(f"    Title  : {Fore.WHITE}{title or url}{Style.RESET_ALL}")
     print(f"    Referer: {Fore.GREEN}{fresh_ref}{Style.RESET_ALL}\n")
@@ -413,7 +421,8 @@ def cmd_search(raw: str, queue_mgr, state: Optional[AppState] = None):
         "--dump-json",
         "--flat-playlist",
         "--default-search", "ytsearch5",
-        query
+        "--",
+        query,
     ]
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=12)
@@ -455,16 +464,18 @@ def cmd_search(raw: str, queue_mgr, state: Optional[AppState] = None):
             return
 
         if choice == "a":
+            accepted = 0
             for it in items:
                 v_id = it.get("id") or it.get("url")
                 v_url = f"https://www.youtube.com/watch?v={v_id}" if len(str(v_id)) == 11 else str(v_id)
-                queue_mgr.enqueue(DownloadJob(url=v_url, display_title=it.get("title")))
-            print(f"{Fore.GREEN}[+] Queued all {len(items)} videos!{Style.RESET_ALL}\n")
+                accepted += int(enqueue_with_feedback(queue_mgr, DownloadJob(url=v_url, display_title=it.get("title"))))
+            print(f"{Fore.GREEN}[+] Queued {accepted}/{len(items)} videos!{Style.RESET_ALL}\n")
         elif choice.isdigit() and 1 <= int(choice) <= len(items):
             pick = items[int(choice) - 1]
             v_id = pick.get("id") or pick.get("url")
             v_url = f"https://www.youtube.com/watch?v={v_id}" if len(str(v_id)) == 11 else str(v_id)
-            queue_mgr.enqueue(DownloadJob(url=v_url, display_title=pick.get("title")))
+            if not enqueue_with_feedback(queue_mgr, DownloadJob(url=v_url, display_title=pick.get("title"))):
+                return
             print(f"{Fore.GREEN}[+] Queued:{Style.RESET_ALL} {pick.get('title')}\n")
 
     except Exception as e:
@@ -496,9 +507,14 @@ def cmd_inspect(raw: str, queue_mgr, state: Optional[AppState] = None):
     ]
     if auto_ref:
         cmd.extend(["--referer", auto_ref])
-    cmd.append(url)
+    cmd.extend(["--", url])
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
+        if res.returncode != 0 and ("403" in (res.stderr or "") or "forbidden" in (res.stderr or "").lower()):
+            from ..engine.format_builder import build_ytdlp_403_impersonate_cmd
+            imp_cmd = build_ytdlp_403_impersonate_cmd(cmd, url, target="chrome", drop_aria2=False)
+            if imp_cmd:
+                res = subprocess.run(imp_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
         if res.returncode != 0 or not res.stdout.strip():
             print(f"{Fore.RED}[!] Could not retrieve video info. ({res.stderr.strip()[:100]}){Style.RESET_ALL}\n")
             return
@@ -558,13 +574,16 @@ def cmd_inspect(raw: str, queue_mgr, state: Optional[AppState] = None):
             prompt=f"{Fore.WHITE}Quick Action:{Style.RESET_ALL} [1] Best Video [2] 1080p [3] MP3 Audio [s] Skip: ",
         )
         if choice == "1":
-            queue_mgr.enqueue(DownloadJob(url=url, referer=auto_ref, preset_override=1))
+            if not enqueue_with_feedback(queue_mgr, DownloadJob(url=url, referer=auto_ref, preset_override=1)):
+                return
             print(f"{Fore.GREEN}[+] Queued in Best Available Quality!{Style.RESET_ALL}\n")
         elif choice == "2":
-            queue_mgr.enqueue(DownloadJob(url=url, referer=auto_ref, preset_override=3))
+            if not enqueue_with_feedback(queue_mgr, DownloadJob(url=url, referer=auto_ref, preset_override=3)):
+                return
             print(f"{Fore.GREEN}[+] Queued in 1080p Full HD!{Style.RESET_ALL}\n")
         elif choice == "3":
-            queue_mgr.enqueue(DownloadJob(url=url, referer=auto_ref, preset_override=7, force_audio=True))
+            if not enqueue_with_feedback(queue_mgr, DownloadJob(url=url, referer=auto_ref, preset_override=7, force_audio=True)):
+                return
             print(f"{Fore.GREEN}[+] Queued as 320kbps MP3 Audio!{Style.RESET_ALL}\n")
 
     except Exception as e:
@@ -636,7 +655,8 @@ def handle_preset_shortcut(keyword: str, arg: str, queue_mgr, state: Optional[Ap
         preset_override=preset_id,
         force_audio=force_audio
     )
-    queue_mgr.enqueue(job)
+    if not enqueue_with_feedback(queue_mgr, job):
+        return False
     print(f"{Fore.GREEN}[+] Queued in {label}:{Style.RESET_ALL} {url}")
     return True
 
@@ -667,7 +687,8 @@ def cmd_nowm(raw: str, queue_mgr, state: Optional[AppState] = None):
             referer=media.referer or url,
             display_title=media.title,
         )
-        queue_mgr.enqueue(job)
+        if not enqueue_with_feedback(queue_mgr, job):
+            return
         print(f"{Fore.GREEN}[+] Queued clean direct stream:{Style.RESET_ALL} {media.direct_url[:80]}...\n")
         return
 
@@ -684,7 +705,8 @@ def cmd_nowm(raw: str, queue_mgr, state: Optional[AppState] = None):
             referer=top_stream.referer or url,
             display_title=top_stream.title,
         )
-        queue_mgr.enqueue(job)
+        if not enqueue_with_feedback(queue_mgr, job):
+            return
         print(f"{Fore.GREEN}[+] Queued best sniffed stream!{Style.RESET_ALL}\n")
         return
 
@@ -718,7 +740,8 @@ def cmd_sniff(raw: str, queue_mgr, state: Optional[AppState] = None):
                     referer=found.referer or src_url,
                     display_title=found.title,
                 )
-                queue_mgr.enqueue(job)
+                if not enqueue_with_feedback(queue_mgr, job):
+                    continue
                 queued += 1
                 print(f"  {Fore.GREEN}[✓]{Style.RESET_ALL} {found.title[:50]} -> {Fore.CYAN}{found.url[:65]}...{Style.RESET_ALL}")
             else:
@@ -753,7 +776,8 @@ def cmd_sniff(raw: str, queue_mgr, state: Optional[AppState] = None):
         referer=chosen.referer or url,
         display_title=chosen.title,
     )
-    queue_mgr.enqueue(job)
+    if not enqueue_with_feedback(queue_mgr, job):
+        return
     print(f"\n{Fore.GREEN}[+] Queued sniffed stream:{Style.RESET_ALL} {chosen.url}\n")
 
 
@@ -792,136 +816,6 @@ def cmd_clean(raw: str, state: Optional[AppState] = None):
         print(f"{Fore.RED}[!] Cleanup failed. Check that FFmpeg is available and file is not locked.{Style.RESET_ALL}\n")
 
 
-def cmd_sub(raw: str, queue_mgr, state: Optional[AppState] = None):
-    """Manage channel and creator subscriptions (list, add, remove, toggle, check)."""
-    state = _resolve_state(state)
-    tokens = raw.split()
-    sub_cmd = tokens[1].lower() if len(tokens) > 1 else "list"
-
-    if sub_cmd in ("list", "ls"):
-        subs = DB.list_subscriptions()
-        if not subs:
-            print(f"\n{Fore.YELLOW}[!] No channel subscriptions registered.{Style.RESET_ALL}")
-            print(f"    Add one using: {Fore.GREEN}sub add <channel_url> [preset_id] [folder]{Style.RESET_ALL}\n")
-            return
-
-        print(f"\n{Fore.CYAN}═══ 📺 CHANNEL & CREATOR SUBSCRIPTIONS ═══{Style.RESET_ALL}")
-        for s in subs:
-            status_badge = f"{Fore.GREEN}ACTIVE{Style.RESET_ALL}" if s.get("enabled") else f"{Fore.LIGHTBLACK_EX}PAUSED{Style.RESET_ALL}"
-            last_chk = s.get("last_checked_at") or "Never"
-            folder_info = f" -> {s.get('custom_folder')}" if s.get("custom_folder") else ""
-            print(f"  {Fore.YELLOW}[#{s.get('id')}]{Style.RESET_ALL} {Fore.WHITE}{s.get('title')}{Style.RESET_ALL} [{status_badge}]")
-            print(f"      URL: {Fore.CYAN}{s.get('url')}{Style.RESET_ALL}")
-            print(f"      Every: {s.get('check_interval_mins')}m | Last: {last_chk}{folder_info} | Preset #{s.get('preset_id')}")
-        print("")
-
-    elif sub_cmd == "add":
-        if len(tokens) < 3:
-            print(f"{Fore.RED}[!] Usage: sub add <channel_url> [preset_id] [folder]{Style.RESET_ALL}\n")
-            return
-        target_url = clean_url(tokens[2])
-        preset_id = int(tokens[3]) if len(tokens) > 3 and tokens[3].isdigit() else 1
-        folder = tokens[4] if len(tokens) > 4 else None
-
-        sub_id = DB.add_subscription(url=target_url, preset_id=preset_id, folder=folder)
-        print(f"\n{Fore.GREEN}[✓] Subscribed [#{sub_id}]:{Style.RESET_ALL} {Fore.CYAN}{target_url}{Style.RESET_ALL}")
-        print(f"    Preset: #{preset_id} | Target Folder: {folder or 'Default downloads'}\n")
-
-    elif sub_cmd in ("remove", "rm", "delete"):
-        if len(tokens) < 3 or not tokens[2].isdigit():
-            print(f"{Fore.RED}[!] Usage: sub remove <id>{Style.RESET_ALL}\n")
-            return
-        sub_id = int(tokens[2])
-        if DB.remove_subscription(sub_id):
-            print(f"\n{Fore.GREEN}[✓] Removed subscription #{sub_id}{Style.RESET_ALL}\n")
-        else:
-            print(f"\n{Fore.RED}[!] Subscription #{sub_id} not found.{Style.RESET_ALL}\n")
-
-    elif sub_cmd in ("toggle", "pause", "resume"):
-        if len(tokens) < 3 or not tokens[2].isdigit():
-            print(f"{Fore.RED}[!] Usage: sub toggle <id>{Style.RESET_ALL}\n")
-            return
-        sub_id = int(tokens[2])
-        if DB.toggle_subscription(sub_id):
-            updated = DB.get_subscription(sub_id)
-            state_str = "ACTIVE" if updated and updated.get("enabled") else "PAUSED"
-            print(f"\n{Fore.GREEN}[✓] Subscription #{sub_id} is now {state_str}.{Style.RESET_ALL}\n")
-        else:
-            print(f"\n{Fore.RED}[!] Subscription #{sub_id} not found.{Style.RESET_ALL}\n")
-
-    elif sub_cmd in ("check", "sync", "poll"):
-        print(f"\n{Fore.CYAN}[⚡] Checking all enabled channel subscriptions for new uploads...{Style.RESET_ALL}")
-        scheduler = SubscriptionScheduler(queue_mgr, state=state, db=DB)
-        new_cnt = scheduler.check_all()
-        print(f"{Fore.GREEN}[✓] Subscription check complete. Enqueued {new_cnt} new media item(s).{Style.RESET_ALL}\n")
-
-    else:
-        print(f"{Fore.RED}[!] Usage: sub <list | add | remove | toggle | check>{Style.RESET_ALL}\n")
-
-
-def cmd_webhook(raw: str, state: Optional[AppState] = None):
-    """Manage notification webhooks (list, add, remove, test)."""
-    state = _resolve_state(state)
-    tokens = raw.split()
-    sub_cmd = tokens[1].lower() if len(tokens) > 1 else "list"
-
-    if sub_cmd in ("list", "ls"):
-        hooks = DB.list_webhooks()
-        if not hooks:
-            print(f"\n{Fore.YELLOW}[!] No webhooks registered.{Style.RESET_ALL}")
-            print(f"    Add one using: {Fore.GREEN}webhook add <url>{Style.RESET_ALL}\n")
-            return
-
-        print(f"\n{Fore.CYAN}═══ 🔔 REGISTERED NOTIFICATION WEBHOOKS ═══{Style.RESET_ALL}")
-        for h in hooks:
-            hook_type = "Discord" if "discord" in h.get("url", "") else "Generic JSON"
-            print(f"  {Fore.YELLOW}[#{h.get('id')}]{Style.RESET_ALL} {Fore.WHITE}{hook_type}{Style.RESET_ALL}")
-            print(f"      URL: {Fore.CYAN}{h.get('url')[:65]}...{Style.RESET_ALL}")
-            print(f"      Events: {h.get('event_types', 'all')}")
-        print("")
-
-    elif sub_cmd == "add":
-        if len(tokens) < 3:
-            print(f"{Fore.RED}[!] Usage: webhook add <url> [event_types]{Style.RESET_ALL}\n")
-            return
-        hook_url = tokens[2].strip("\"'")
-        events = tokens[3].lower() if len(tokens) > 3 else "all"
-        hid = DB.add_webhook(hook_url, event_types=events)
-        print(f"\n{Fore.GREEN}[✓] Webhook #{hid} registered!{Style.RESET_ALL} ({hook_url[:45]}...)\n")
-
-    elif sub_cmd in ("remove", "rm", "delete"):
-        if len(tokens) < 3 or not tokens[2].isdigit():
-            print(f"{Fore.RED}[!] Usage: webhook remove <id>{Style.RESET_ALL}\n")
-            return
-        hid = int(tokens[2])
-        if DB.delete_webhook(hid):
-            print(f"\n{Fore.GREEN}[✓] Webhook #{hid} removed.{Style.RESET_ALL}\n")
-        else:
-            print(f"\n{Fore.RED}[!] Webhook #{hid} not found.{Style.RESET_ALL}\n")
-
-    elif sub_cmd == "test":
-        target = tokens[2] if len(tokens) > 2 else ""
-        test_url = target
-        if target.isdigit():
-            hooks = DB.list_webhooks()
-            match = [h for h in hooks if h.get("id") == int(target)]
-            test_url = match[0].get("url") if match else ""
-
-        if not test_url:
-            print(f"{Fore.RED}[!] Usage: webhook test <id | url>{Style.RESET_ALL}\n")
-            return
-
-        print(f"\n{Fore.CYAN}[⚡] Sending test ping notification...{Style.RESET_ALL}")
-        ok = WEBHOOK_DISPATCHER.test_webhook(test_url)
-        if ok:
-            print(f"{Fore.GREEN}[✓] Webhook notification dispatched successfully!{Style.RESET_ALL}\n")
-        else:
-            print(f"{Fore.RED}[!] Failed to send webhook. Check URL and connection.{Style.RESET_ALL}\n")
-
-    else:
-        print(f"{Fore.RED}[!] Usage: webhook <list | add | remove | test>{Style.RESET_ALL}\n")
-
-
 def cmd_batch(raw: str, queue_mgr, state: Optional[AppState] = None):
     """Import a text file containing multiple URLs and enqueue them for download."""
     state = _resolve_state(state)
@@ -943,8 +837,7 @@ def cmd_batch(raw: str, queue_mgr, state: Optional[AppState] = None):
         print(f"\n{Fore.CYAN}[⚡] Importing batch download list from {filepath.name}...{Style.RESET_ALL}")
         for valid_url in filter_valid_media_urls_batch(lines, media_filter_only=False):
             job = DownloadJob(url=valid_url)
-            queue_mgr.enqueue(job)
-            enqueued_count += 1
+            enqueued_count += int(enqueue_with_feedback(queue_mgr, job))
 
         print(f"{Fore.GREEN}[✓] Successfully enqueued {enqueued_count} task(s) from {filepath.name}!{Style.RESET_ALL}\n")
     except Exception as e:
@@ -1067,10 +960,6 @@ def get_next_rank_number(target_dir: Path, queue_mgr=None) -> int:
                 stem = f.stem.strip()
                 if stem.isdigit():
                     existing_nums.append(int(stem))
-                else:
-                    m = re.match(r"^(\d+)", stem)
-                    if m:
-                        existing_nums.append(int(m.group(1)))
 
     if queue_mgr is not None:
         try:
@@ -1089,10 +978,6 @@ def get_next_rank_number(target_dir: Path, queue_mgr=None) -> int:
                     stem = Path(tmpl).stem.strip()
                     if stem.isdigit():
                         existing_nums.append(int(stem))
-                    else:
-                        m = re.match(r"^(\d+)", stem)
-                        if m:
-                            existing_nums.append(int(m.group(1)))
         except Exception:
             pass
 
@@ -1236,9 +1121,11 @@ def cmd_rank(raw: str, queue_mgr, state: Optional[AppState] = None):
         preset_override=1,  # Best Available MP4
         force_video=True,
         needs_quality_prompt=False,
+        skip_archive=True,
     )
 
-    queue_mgr.enqueue(job)
+    if not enqueue_with_feedback(queue_mgr, job):
+        return
     play_sound("notice", enabled=state.config.get("sound_effects", True))
 
     print(

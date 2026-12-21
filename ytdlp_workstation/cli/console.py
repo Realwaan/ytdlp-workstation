@@ -26,6 +26,7 @@ import sys
 import time
 import shutil
 import threading
+import unicodedata
 from collections import OrderedDict
 from contextlib import contextmanager
 from typing import Optional, TextIO
@@ -33,9 +34,33 @@ from typing import Optional, TextIO
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 
+def _cells(char: str) -> int:
+    if unicodedata.category(char) in ("Mn", "Me", "Cf"):
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+
+
 def visible_len(text: str) -> int:
-    """Length of text as rendered (ANSI escape sequences stripped)."""
-    return len(_ANSI_RE.sub("", text))
+    """Terminal columns, excluding ANSI styling and combining marks."""
+    plain = _ANSI_RE.sub("", text)
+    return len(plain) if plain.isascii() else sum(map(_cells, plain))
+
+
+def _fit(text: str, width: int, *, tail: bool = False) -> str:
+    """Return text that fits in width cells, marking a clipped edge."""
+    if width <= 0:
+        return ""
+    if visible_len(text) <= width:
+        return text
+    plain = _ANSI_RE.sub("", text)
+    remaining = width - 1
+    part = []
+    for char in reversed(plain) if tail else plain:
+        remaining -= _cells(char)
+        if remaining < 0:
+            break
+        part.append(char)
+    return "…" + "".join(reversed(part)) if tail else "".join(part) + "…"
 
 
 class Console:
@@ -171,6 +196,10 @@ class Console:
         with self._lock:
             self._flush_pending()
             self._erase_live()
+            # Only the last row belongs to the editable prompt.
+            if self._live and "\n" in prompt:
+                above, _, prompt = prompt.rpartition("\n")
+                self.stream.write(above + "\n")
             self._prompt = prompt
             self._buffer = ""
             self._cursor_pos = 0
@@ -180,9 +209,8 @@ class Console:
     def echo(self, text: str) -> None:
         """Append typed characters to the prompt buffer."""
         with self._lock:
-            self._buffer += text
-            self._cursor_pos = len(self._buffer)
-            if self._prompt_drawn:
+            self.set_buffer(self._buffer + text)
+            if self._prompt_drawn and not self._live:
                 self.stream.write(text)
                 self.flush()
 
@@ -194,11 +222,7 @@ class Console:
                 cursor_pos = len(text)
             self._cursor_pos = max(0, min(len(text), cursor_pos))
             if self._prompt_drawn and self._live:
-                line = "\r\x1b[K" + (self._prompt or "") + text
-                if self._cursor_pos < len(text):
-                    diff = len(text) - self._cursor_pos
-                    line += f"\x1b[{diff}D"
-                self.stream.write(line)
+                self.stream.write("\r\x1b[K" + self._prompt_row())
                 self.flush()
 
     def end_prompt(self, commit: bool = True) -> None:
@@ -280,27 +304,42 @@ class Console:
         self._prompt_drawn = False
         self._status_drawn = 0
 
+    @staticmethod
+    def _row_width() -> int:
+        # Leave the last column unused so Windows Terminal never auto-wraps.
+        return max(1, shutil.get_terminal_size((80, 20)).columns - 1)
+
+    def _prompt_row(self) -> str:
+        """Scroll the visible input horizontally without changing its contents."""
+        width = self._row_width()
+        input_space = min(24, width - width // 3) if self._buffer else 0
+        prefix = _fit(self._prompt or "", width - input_space)
+        available = width - visible_len(prefix)
+        cursor = self._cursor_pos if self._cursor_pos is not None else len(self._buffer)
+        before = self._buffer[:cursor]
+        after = self._buffer[cursor:]
+        reserve = min(visible_len(after), available // 3)
+        left = _fit(before, available - reserve, tail=True)
+        right = _fit(after, available - visible_len(left))
+        back = visible_len(right)
+        return prefix + left + right + (f"\x1b[{back}D" if back else "")
+
     def _draw_live(self) -> None:
         if self._suspended:
             return
         out = self.stream
         if self._live and self._status:
-            width = max(20, shutil.get_terminal_size((80, 20)).columns - 1)
+            width = self._row_width()
             ordered_keys = sorted(
                 self._status.keys(),
                 key=lambda k: 0 if k == "__aggregate__" else 1,
             )
             for k in ordered_keys:
-                line = self._status[k]
-                if visible_len(line) > width:
-                    line = _ANSI_RE.sub("", line)[: width - 1] + "…"
+                line = _fit(self._status[k], width)
                 out.write(line + "\x1b[0m\n")
             self._status_drawn = len(self._status)
         if self._prompt is not None:
-            out.write(self._prompt + self._buffer)
-            if self._cursor_pos is not None and self._cursor_pos < len(self._buffer):
-                diff = len(self._buffer) - self._cursor_pos
-                out.write(f"\x1b[{diff}D")
+            out.write(self._prompt_row() if self._live else self._prompt + self._buffer)
             self._prompt_drawn = True
 
 

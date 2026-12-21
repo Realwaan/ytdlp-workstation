@@ -6,6 +6,7 @@ Handles portable installation vs user-home directory data storage.
 import os
 import sys
 import json
+import threading
 import importlib.util
 from pathlib import Path
 from typing import Dict, Any, List, Optional
@@ -18,9 +19,9 @@ def _detect_portable_mode() -> bool:
     """Check if workstation is running in portable folder mode or installed globally."""
     try:
         if (MODULE_DIR / "run.bat").exists() or (MODULE_DIR / "scripts" / "setup.bat").exists() or (MODULE_DIR / "setup.bat").exists():
-            test_file = MODULE_DIR / ".write_test"
+            test_file = MODULE_DIR / f".write_test.{os.getpid()}"
             test_file.touch()
-            test_file.unlink()
+            test_file.unlink(missing_ok=True)
             return True
     except (PermissionError, OSError):
         pass
@@ -67,6 +68,7 @@ def _find_binary(name: str) -> Path:
 
 YTDLP_EXE = _find_binary("yt-dlp.exe")
 FFMPEG_EXE = _find_binary("ffmpeg.exe")
+FFPROBE_EXE = _find_binary("ffprobe.exe")
 ARIA2C_EXE = _find_binary("aria2c.exe")
 
 _HAS_YTDLP_MOD: Optional[bool] = None
@@ -110,10 +112,13 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "cookies_file": "none",             # Netscape formatted cookies.txt path or 'none'
     "subtitles_mode": "off",            # 'off', 'en', 'all'
     "speed_limit": "none",              # 'none', '5M', '10M', etc.
+    "parallel_fragments": "auto",       # Per segmented download, independent of queue workers
     "sponsorblock": False,              # Auto-skip sponsored YouTube segments
     "media_filter_only": True,          # Filter clipboard to only known media domains/extensions
     "max_concurrent_downloads": 2,      # Multi-worker parallel downloads (1 to 5)
     "stall_timeout": 300,               # Kill downloads with no output for this many seconds (0 = disabled)
+    "verify_media": True,                # Check reported media streams with FFprobe when available
+    "resume_direct_downloads": True,    # Resume direct files only with a matching strong ETag
     "use_download_archive": True,       # Auto-skip already downloaded media in playlists
     "codec_preference": "auto",         # 'auto', 'compatibility' (H.264/AAC), 'quality' (AV1/VP9)
     "music_engine_provider": "ytm",     # 'ytm' (YouTube Music clean studio) or 'yt' (Standard YouTube)
@@ -126,46 +131,76 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 }
 
 
+def speed_limit(config: Dict[str, Any]) -> Optional[str]:
+    """Normalize disabled settings before choosing a downloader or building flags."""
+    rate = str(config.get("speed_limit") or "").strip()
+    return None if rate.lower() in ("", "none", "off", "0", "unlimited") else rate
+
+
+def parallel_fragments(config: Dict[str, Any]) -> int:
+    """Use the Rust engine's full window for a single uncapped download."""
+    count = config.get("parallel_fragments", "auto")
+    if isinstance(count, int) and not isinstance(count, bool) and 1 <= count <= 32:
+        return count
+    if config.get("max_concurrent_downloads", 2) == 1 and not speed_limit(config):
+        return 32
+    return 16
+
+
 class ConfigManager:
     """Thread-safe configuration manager."""
 
     def __init__(self, config_path: Path = CONFIG_FILE):
         self.config_path = config_path
+        self._lock = threading.RLock()
         self._config = self.load()
 
     def load(self) -> Dict[str, Any]:
-        cfg = DEFAULT_CONFIG.copy()
-        if self.config_path.exists():
-            try:
-                with open(self.config_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    if isinstance(data, dict):
-                        cfg.update(data)
-            except Exception:
-                pass
-        return cfg
+        with self._lock:
+            cfg = DEFAULT_CONFIG.copy()
+            if self.config_path.exists():
+                try:
+                    with open(self.config_path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                        if isinstance(data, dict):
+                            cfg.update(data)
+                except Exception:
+                    pass
+            return cfg
 
     def save(self) -> bool:
-        try:
-            temp_path = self.config_path.with_suffix(".tmp")
-            with open(temp_path, "w", encoding="utf-8") as f:
-                json.dump(self._config, f, indent=4)
-            temp_path.replace(self.config_path)
-            return True
-        except Exception:
-            return False
+        with self._lock:
+            temp_path = self.config_path.with_name(
+                f"{self.config_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
+            try:
+                self.config_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(temp_path, "w", encoding="utf-8") as f:
+                    json.dump(self._config, f, indent=4)
+                temp_path.replace(self.config_path)
+                return True
+            except Exception:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                return False
 
     def get(self, key: str, default: Any = None) -> Any:
-        return self._config.get(key, default)
+        with self._lock:
+            return self._config.get(key, default)
 
     def set(self, key: str, value: Any) -> None:
-        self._config[key] = value
-        self.save()
+        with self._lock:
+            self._config[key] = value
+            self.save()
 
     def update(self, mapping: Dict[str, Any]) -> None:
-        self._config.update(mapping)
-        self.save()
+        with self._lock:
+            self._config.update(mapping)
+            self.save()
 
     @property
     def data(self) -> Dict[str, Any]:
-        return self._config
+        with self._lock:
+            return self._config

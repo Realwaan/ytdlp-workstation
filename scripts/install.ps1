@@ -1,6 +1,6 @@
-# ==============================================================================
-# ⚡ YT-DLP Workstation 1-Line Web Installer for Windows
-# Run via: powershell -c "irm https://raw.githubusercontent.com/Realwaan/ytdlp-workstation/main/install.ps1 | iex"
+﻿# ==============================================================================
+# [OK] YT-DLP Workstation 1-Line Web Installer for Windows
+# Run via: powershell -c "irm https://raw.githubusercontent.com/Realwaan/ytdlp-workstation/main/scripts/install.ps1 | iex"
 # ==============================================================================
 
 $ErrorActionPreference = "Stop"

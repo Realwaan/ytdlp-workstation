@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Optional
 
 from ..core.state import STATE, DownloadJob, AppState, resolve_state
-from ..core.config import DEFAULT_DOWNLOAD_DIR, YTDLP_EXE
+from ..core.config import DEFAULT_DOWNLOAD_DIR, YTDLP_EXE, get_ytdlp_cli_prefix, parallel_fragments, speed_limit
 from ..core.presets import PRESETS, QUALITY_SHORTCUT_MAP
 from ..queue.manager import QueueManager
 from ..extractors.url_detector import is_valid_media_url, extract_media_url, GENERIC_URL_REGEX, clean_url
@@ -28,9 +28,10 @@ from ..extractors.referer import auto_detect_referer, KNOWN_STREAMING_DOMAINS
 from ..extractors.title_detector import detect_stream_title
 from ..extractors.spotify import is_spotify_url
 from ..engine.fragment_merger import find_fragment_groups, merge_all_pending_fragments
+from ..engine.rust_accel import HAS_RUST_CORE, is_rust_enabled, set_rust_enabled
 from ..utils.system import sanitize_filename, open_file_or_folder
 from .console import CONSOLE
-from .ui import Fore, Style, print_banner, print_help, format_job_progress, format_linux_bar
+from .ui import enqueue_with_feedback, Fore, Style, print_banner, print_help, format_job_progress, format_linux_bar
 from .input_reader import prompt_video_quality, inspect_and_pick_formats, ask_text
 from .commands import (
     cmd_play,
@@ -82,23 +83,24 @@ def select_preset_menu(state: Optional[AppState] = None):
         print(f"{Fore.GREEN}[✓] Default preset set to #{choice}: {PRESETS[int(choice)]['name']}{Style.RESET_ALL}\n")
 
 
-def toggle_settings_menu(state: Optional[AppState] = None):
+def toggle_settings_menu(state: Optional[AppState] = None, queue_mgr: Optional[QueueManager] = None):
     """Full settings configuration menu."""
     state = _resolve_state(state)
     print(f"\n{Fore.CYAN}═══ WORKSTATION SETTINGS ═══{Style.RESET_ALL}")
     print(f"  [1] Ask Quality on Each Download              : {'ON' if state.config.get('ask_quality_each_time', True) else 'OFF'}")
     print(f"  [2] Browser Cookies                           : {state.config.get('browser_cookies', 'none').upper()}")
     print(f"  [3] Subtitles Mode                            : {state.config.get('subtitles_mode', 'off').upper()}")
-    print(f"  [4] Speed Limit                               : {state.config.get('speed_limit', 'none').upper()}")
+    print(f"  [4] Speed Limit                               : {speed_limit(state.config) or 'Unlimited'}")
     print(f"  [5] Desktop Notifications                     : {'ON' if state.config.get('desktop_notifications', True) else 'OFF'}")
     print(f"  [6] Sound Effects (Chimes)                    : {'ON' if state.config.get('sound_effects', True) else 'OFF'}")
     print(f"  [7] SponsorBlock                              : {'ON' if state.config.get('sponsorblock', False) else 'OFF'}")
     print(f"  [8] Download Archive (Duplicate Blocker)      : {'ON' if state.config.get('use_download_archive', True) else 'OFF'}")
     print(f"  [9] Max Parallel Concurrent Workers           : {state.config.get('max_concurrent_downloads', 2)}")
     print(f"  [a] Codec Preference                          : {state.config.get('codec_preference', 'auto').upper()}")
-    print(f"  [w] Prefer No-Watermark Streams               : {'ON' if state.config.get('prefer_no_watermark', True) else 'OFF'}")
+    print(f"  [w] Prefer No-Watermark Streams (uses TikWM)  : {'ON' if state.config.get('prefer_no_watermark', True) else 'OFF'}")
     print(f"  [n] Audio Loudness Normalization (EBU R128)   : {'ON' if state.config.get('audio_loudness_norm', False) else 'OFF'}")
     print(f"  [l] Auto-Download Synchronized Lyrics (.lrc)  : {'ON' if state.config.get('download_lyrics', False) else 'OFF'}")
+    print(f"  [r] Native Rust Acceleration Core             : {'ON' if is_rust_enabled() else 'OFF'}")
     print(f"  [b] Back\n")
 
     choice = ask_text(f"{Fore.CYAN}Enter setting number to toggle/change: {Style.RESET_ALL}", state).lower()
@@ -126,9 +128,16 @@ def toggle_settings_menu(state: Optional[AppState] = None):
     elif choice == "9":
         w = ask_text("Enter worker count (1-5): ", state)
         if w.isdigit() and 1 <= int(w) <= 5:
-            state.set_config("max_concurrent_downloads", int(w))
+            if queue_mgr is not None:
+                queue_mgr.set_max_workers(int(w))
+            else:
+                state.set_config("max_concurrent_downloads", int(w))
     elif choice == "a":
-        cmd_codec("codec", state=state)
+        c_modes = ["auto", "compatibility", "quality"]
+        cur_c = state.config.get("codec_preference", "auto")
+        nxt_c = c_modes[(c_modes.index(cur_c) + 1) % len(c_modes)] if cur_c in c_modes else "compatibility"
+        state.set_config("codec_preference", nxt_c)
+        print(f"{Fore.GREEN}[✓] Codec preference switched to: {nxt_c.upper()}{Style.RESET_ALL}")
     elif choice == "w":
         cur_wm = state.config.get("prefer_no_watermark", True)
         state.set_config("prefer_no_watermark", not cur_wm)
@@ -138,6 +147,13 @@ def toggle_settings_menu(state: Optional[AppState] = None):
     elif choice == "l":
         cur_lyr = state.config.get("download_lyrics", False)
         state.set_config("download_lyrics", not cur_lyr)
+    elif choice == "r":
+        if HAS_RUST_CORE:
+            new_r = not is_rust_enabled()
+            set_rust_enabled(new_r)
+            state.set_config("use_rust_core", new_r)
+        else:
+            print(f"{Fore.YELLOW}[!] ytdlp_rust_core is not compiled.{Style.RESET_ALL}")
     print(f"{Fore.GREEN}[✓] Settings saved.{Style.RESET_ALL}\n")
 
 
@@ -206,6 +222,20 @@ def handle_user_command(user_input: str, queue_mgr: QueueManager, state: Optiona
             print(f"\n{Fore.GREEN}[✓] Parallel worker concurrency set to: {arg_part}{Style.RESET_ALL}\n")
         return
 
+    if first_word == "fragments":
+        value = arg_part.lower()
+        if value == "auto":
+            state.set_config("parallel_fragments", "auto")
+        elif value.isdecimal() and len(value) <= 2 and 1 <= int(value) <= 32:
+            state.set_config("parallel_fragments", int(value))
+        elif value:
+            print("Use 'fragments auto' or 'fragments 1' through 'fragments 32'.")
+            return
+        mode = "auto" if state.config.get("parallel_fragments", "auto") == "auto" else "manual"
+        print(f"New segmented downloads can fetch up to {parallel_fragments(state.config)} "
+              f"fragments at once ({mode}).")
+        return
+
     if first_word in ("play", "song", "music", "watch", "view"):
         cmd_play(raw, queue_mgr, state=state)
     elif first_word in ("rank", "ranking", "top") or (first_word.lstrip("#").isdigit() and first_word not in QUALITY_SHORTCUT_MAP and int(first_word.lstrip("#")) < 500):
@@ -233,6 +263,15 @@ def handle_user_command(user_input: str, queue_mgr: QueueManager, state: Optiona
                 enqueue_spotify_download(s_url, queue_mgr, state=state)
     elif first_word in ("archive", "arch"):
         cmd_archive_management(raw, state=state)
+    elif first_word == "subs" and arg_part.lower().startswith("list "):
+        url = extract_media_url(arg_part[5:].strip())
+        if url:
+            try:
+                subprocess.run([*get_ytdlp_cli_prefix(), "--list-subs", "--", url], check=True)
+            except (OSError, subprocess.CalledProcessError) as exc:
+                print(f"Subtitle lookup failed ({exc})")
+        else:
+            print("Usage: subs list <URL>")
     elif first_word in ("sub", "subscription", "subscriptions") or (first_word == "subs" and arg_part.split() and arg_part.split()[0].lower() in ("add", "list", "ls", "rm", "remove", "delete", "toggle", "check", "sync", "poll")):
         cmd_sub(raw, queue_mgr, state=state)
     elif first_word in ("webhook", "webhooks", "hook", "hooks"):
@@ -266,44 +305,51 @@ def handle_user_command(user_input: str, queue_mgr: QueueManager, state: Optiona
     elif first_word in ("ref", "referer"):
         tokens = raw.split(maxsplit=2)
         if len(tokens) >= 3:
-            r_url, s_url = tokens[1], tokens[2]
-            queue_mgr.enqueue(DownloadJob(url=s_url, referer=r_url))
-            print(f"{Fore.GREEN}[+] Queued with Referer [{r_url}]: {s_url}{Style.RESET_ALL}\n")
+            r_url, s_url = tokens[1].strip("\"'"), tokens[2].strip("\"'")
         elif len(tokens) == 2:
-            s_url = tokens[1]
-            queue_mgr.enqueue(DownloadJob(url=s_url, referer=state.last_seen_website))
-            print(f"{Fore.GREEN}[+] Queued with Referer [{state.last_seen_website}]: {s_url}{Style.RESET_ALL}\n")
+            r_url, s_url = state.last_seen_website, tokens[1].strip("\"'")
         else:
-            ref_in = ask_text("Referer URL >>> ", state)
-            str_in = ask_text("Stream URL (.m3u8) >>> ", state)
-            if str_in:
-                queue_mgr.enqueue(DownloadJob(url=str_in, referer=ref_in or state.last_seen_website))
-                print(f"{Fore.GREEN}[+] Queued!{Style.RESET_ALL}\n")
-    elif first_word in ("trim", "clip") and any(ch.isdigit() for ch in arg_part):
+            r_url = ask_text("Referer URL >>> ", state).strip("\"'") or state.last_seen_website
+            s_url = ask_text("Stream URL (.m3u8) >>> ", state).strip("\"'")
+        if s_url and (is_valid_media_url(s_url) or s_url.startswith(("http://", "https://"))):
+            if not enqueue_with_feedback(queue_mgr, DownloadJob(url=s_url, referer=r_url)):
+                return
+            print(f"{Fore.GREEN}[+] Queued with Referer [{r_url}]: {s_url}{Style.RESET_ALL}\n")
+        else:
+            print(f"{Fore.RED}[!] Usage: ref [referer_url] <stream_url>{Style.RESET_ALL}\n")
+    elif (
+        first_word in ("trim", "clip")
+        and len(raw.split(maxsplit=2)) >= 3
+        and "-" in raw.split(maxsplit=2)[1]
+        and any(ch.isdigit() for ch in raw.split(maxsplit=2)[1])
+    ):
         tokens = raw.split(maxsplit=2)
-        if len(tokens) >= 3:
-            u = extract_media_url(tokens[2]) or tokens[2]
-            auto_ref = auto_detect_referer(u, last_seen_website=state.last_seen_website, default_referer=state.config.get("default_stream_referer", "https://movy.sx/"))
-            queue_mgr.enqueue(DownloadJob(url=u, referer=auto_ref, download_section=tokens[1]))
-            print(f"{Fore.GREEN}[+] Queued clip [{tokens[1]}]: {tokens[2]}{Style.RESET_ALL}\n")
+        u = extract_media_url(tokens[2]) or tokens[2]
+        auto_ref = auto_detect_referer(u, last_seen_website=state.last_seen_website, default_referer=state.config.get("default_stream_referer", "https://movy.sx/"))
+        if not enqueue_with_feedback(queue_mgr, DownloadJob(url=u, referer=auto_ref, download_section=tokens[1])):
+            return
+        print(f"{Fore.GREEN}[+] Queued clip [{tokens[1]}]: {tokens[2]}{Style.RESET_ALL}\n")
     elif first_word in ("items", "range"):
         tokens = raw.split(maxsplit=2)
         if len(tokens) >= 3:
             u = extract_media_url(tokens[2]) or tokens[2]
             auto_ref = auto_detect_referer(u, last_seen_website=state.last_seen_website, default_referer=state.config.get("default_stream_referer", "https://movy.sx/"))
-            queue_mgr.enqueue(DownloadJob(url=u, referer=auto_ref, playlist_items=tokens[1]))
+            if not enqueue_with_feedback(queue_mgr, DownloadJob(url=u, referer=auto_ref, playlist_items=tokens[1])):
+                return
             print(f"{Fore.GREEN}[+] Queued playlist items [{tokens[1]}]: {tokens[2]}{Style.RESET_ALL}\n")
     elif first_word == "subs":
         tokens = raw.split(maxsplit=2)
         if len(tokens) >= 3:
             lang, u = tokens[1], extract_media_url(tokens[2]) or tokens[2]
             auto_ref = auto_detect_referer(u, last_seen_website=state.last_seen_website, default_referer=state.config.get("default_stream_referer", "https://movy.sx/"))
-            queue_mgr.enqueue(DownloadJob(url=u, referer=auto_ref, force_subs=True, sub_lang=lang))
+            if not enqueue_with_feedback(queue_mgr, DownloadJob(url=u, referer=auto_ref, force_subs=True, sub_lang=lang)):
+                return
             print(f"{Fore.GREEN}[+] Queued with subtitles [{lang}]: {u}{Style.RESET_ALL}\n")
         elif len(tokens) == 2 and is_valid_media_url(tokens[1]):
             u = extract_media_url(tokens[1]) or tokens[1]
             auto_ref = auto_detect_referer(u, last_seen_website=state.last_seen_website, default_referer=state.config.get("default_stream_referer", "https://movy.sx/"))
-            queue_mgr.enqueue(DownloadJob(url=u, referer=auto_ref, force_subs=True, sub_lang="en"))
+            if not enqueue_with_feedback(queue_mgr, DownloadJob(url=u, referer=auto_ref, force_subs=True, sub_lang="en")):
+                return
             print(f"{Fore.GREEN}[+] Queued with English subtitles: {u}{Style.RESET_ALL}\n")
         else:
             print(f"{Fore.RED}[!] Usage: subs [lang] <URL>{Style.RESET_ALL}\n")
@@ -314,7 +360,8 @@ def handle_user_command(user_input: str, queue_mgr: QueueManager, state: Optiona
             auto_ref = auto_detect_referer(u, last_seen_website=state.last_seen_website, default_referer=state.config.get("default_stream_referer", "https://movy.sx/"))
             custom_fmt = inspect_and_pick_formats(u, referer=auto_ref, state=state)
             if custom_fmt:
-                queue_mgr.enqueue(DownloadJob(url=u, referer=auto_ref, custom_format_str=custom_fmt))
+                if not enqueue_with_feedback(queue_mgr, DownloadJob(url=u, referer=auto_ref, custom_format_str=custom_fmt)):
+                    return
                 print(f"{Fore.GREEN}[+] Queued format [{custom_fmt}]: {u}{Style.RESET_ALL}\n")
     elif first_word == "cookies":
         b = arg_part.strip().lower() if arg_part else ask_text("Enter browser (chrome, edge, firefox, brave, or off): ", state).lower()
@@ -350,7 +397,7 @@ def handle_user_command(user_input: str, queue_mgr: QueueManager, state: Optiona
     elif first_word in ("p", "preset"):
         select_preset_menu(state=state)
     elif first_word in ("s", "settings"):
-        toggle_settings_menu(state=state)
+        toggle_settings_menu(state=state, queue_mgr=queue_mgr)
     elif first_word in ("h", "history"):
         if arg_part == "clear":
             state.history_manager.clear_history()
@@ -399,8 +446,10 @@ def handle_user_command(user_input: str, queue_mgr: QueueManager, state: Optiona
             custom_title = arg_part.strip(" \"'") if arg_part else ask_text("🎬 Output Movie Name (or press Enter for default): ", state).strip(" \"'")
             total_f = sum(len(v) for v in groups.values())
             print(f"\n{Fore.CYAN}[⚡] Merging {total_f} fragments into MP4 video...{Style.RESET_ALL}")
+            merge_job_ids = set()
 
             def _merge_prog(j: DownloadJob):
+                merge_job_ids.add(j.id)
                 if CONSOLE.live:
                     CONSOLE.set_status(j.id, format_job_progress(j))
                 else:
@@ -423,8 +472,10 @@ def handle_user_command(user_input: str, queue_mgr: QueueManager, state: Optiona
                 output_title=custom_title or None,
                 on_progress=_merge_prog,
             )
-            for k in list(CONSOLE._status.keys()):
+            for k in merge_job_ids:
                 CONSOLE.clear_status(k)
+            if len(merged) != len(groups):
+                print(f"{Fore.YELLOW}Some merges failed. Recovery files retained.{Style.RESET_ALL}")
             for mp in merged:
                 sz_gb = mp.stat().st_size / (1024 ** 3)
                 print(f"{Fore.GREEN}[✓] Merged Complete:{Style.RESET_ALL} {Fore.LIGHTGREEN_EX}{mp.name}{Style.RESET_ALL} ({sz_gb:.2f} GB)\n")
@@ -446,12 +497,14 @@ def handle_user_command(user_input: str, queue_mgr: QueueManager, state: Optiona
             if chosen_preset is not None or custom_fmt is not None:
                 job.preset_override = chosen_preset
                 job.custom_format_str = custom_fmt
-                queue_mgr.enqueue(job)
+                if not enqueue_with_feedback(queue_mgr, job):
+                    return
                 title_note = f"{Fore.LIGHTGREEN_EX}{job.display_title}{Style.RESET_ALL} — " if job.display_title else ""
                 ref_note = f" {Fore.LIGHTBLACK_EX}(referer: {auto_ref}){Style.RESET_ALL}" if auto_ref else ""
                 print(f"{Fore.GREEN}[+] Queued{Style.RESET_ALL} {Fore.CYAN}[{job.id}]{Style.RESET_ALL} {title_note}{m_url}{ref_note}\n")
         else:
-            queue_mgr.enqueue(job)
+            if not enqueue_with_feedback(queue_mgr, job):
+                return
             title_note = f"{Fore.LIGHTGREEN_EX}{job.display_title}{Style.RESET_ALL} — " if job.display_title else ""
             ref_note = f" {Fore.LIGHTBLACK_EX}(referer: {auto_ref}){Style.RESET_ALL}" if auto_ref else ""
             print(f"{Fore.GREEN}[+] Queued{Style.RESET_ALL} {Fore.CYAN}[{job.id}]{Style.RESET_ALL} {title_note}{m_url}{ref_note}\n")

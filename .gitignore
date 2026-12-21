@@ -20,6 +20,9 @@ data/scratch/
 data/*.db
 data/*.db-shm
 data/*.db-wal
+queue.sqlite3
+queue.sqlite3-*
+.workstation-parts/
 *.db
 downloads/
 *.mp4
@@ -65,6 +68,7 @@ aria2c.exe
 # Packaging & Distribution artifacts
 build/
 dist/
+target/
 *.egg-info/
 *.pyd
 *.so

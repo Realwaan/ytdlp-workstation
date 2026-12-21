@@ -11,11 +11,15 @@ from pathlib import Path
 from typing import Callable, Optional
 from ..core.state import DownloadJob
 from ..core.config import DEFAULT_DOWNLOAD_DIR, ARIA2C_EXE
-from ..utils.system import cleanup_orphaned_fragments, set_console_title, reset_console_title
+from ..utils.system import set_console_title, reset_console_title
 from .format_builder import build_native_ytdlp_opts
-from .fragment_merger import find_fragment_groups, merge_fragment_group
 from .hls_turbo import is_hls_turbo_candidate, run_hls_turbo_download
-from .subprocess_engine import run_subprocess_download
+from .media_output import confirm_output, existing_output
+from .subprocess_engine import (
+    _has_http_403_error,
+    _is_nonfatal_thumbnail_error,
+    run_subprocess_download,
+)
 from . import fragment_registry
 
 # Importing yt_dlp costs ~0.5s of startup. It is only needed when the native
@@ -46,22 +50,31 @@ class _CancelledError(Exception):
 
 
 class _CaptureLogger:
-    """Minimal yt-dlp logger that records messages so archive-skip notices can be detected."""
+    """Keep the outcome of a long playlist without retaining its entire log."""
 
     def __init__(self):
-        self.messages = []
+        self.archive_skipped = False
+        self.last_error = ""
+        self.thumbnail_only = True
+        self.http_403 = False
 
     def debug(self, msg):
-        self.messages.append(msg)
+        text = str(msg)
+        if "has already been recorded in the archive" in text:
+            self.archive_skipped = True
+        if "ERROR:" in text or "Unable to embed" in text or _has_http_403_error([text]):
+            self.error(text)
 
-    def info(self, msg):
-        self.messages.append(msg)
-
-    def warning(self, msg):
-        self.messages.append(msg)
+    info = warning = debug
 
     def error(self, msg):
-        self.messages.append(msg)
+        text = str(msg)
+        if not _is_nonfatal_thumbnail_error([text]):
+            self.thumbnail_only = False
+        elif not self.thumbnail_only:
+            return
+        self.last_error = text
+        self.http_403 |= _has_http_403_error([text])
 
 
 def execute_download_job(
@@ -78,12 +91,13 @@ def execute_download_job(
         job.status = "CANCELLED"
         return False
 
+    job.output_path = job.saved_filename = job.error_message = ""
+    job.was_archive_skipped = False
+    job.final_outputs.clear()
+
     # Direct HLS (.m3u8) Tokio HTTP/2 Turbo fast-path (skips creating thousands of -Frag files on disk;
     # automatically returns None and falls through to yt-dlp for encrypted, live, or multi-audio streams).
-    if (
-        getattr(run_subprocess_download, "__module__", "") == "ytdlp_workstation.engine.subprocess_engine"
-        and is_hls_turbo_candidate(job, config)
-    ):
+    if is_hls_turbo_candidate(job, config):
         hls_result = run_hls_turbo_download(job, config, on_progress=on_progress)
         if hls_result is not None:
             return hls_result
@@ -103,6 +117,12 @@ def execute_download_job(
     capture_logger = _CaptureLogger()
     opts["logger"] = capture_logger
 
+    def _after_move(filepath):
+        job.output_path = str(filepath)
+        job.final_outputs.append(job.output_path)
+
+    opts["post_hooks"] = [_after_move]
+
     def _pp_hook(d: dict):
         # Fires after each postprocessor (incl. final MoveFiles) — captures the
         # real output filepath so the queue never needs to scan the folder.
@@ -112,6 +132,7 @@ def execute_download_job(
             if fp:
                 p = Path(fp)
                 job.saved_filename = p.name
+                job.output_path = str(p.absolute())
                 try:
                     if p.exists():
                         b = p.stat().st_size
@@ -199,56 +220,62 @@ def execute_download_job(
             ret_code = ydl.download([job.url])
             if job.is_cancelled.is_set():
                 job.status = "CANCELLED"
-                cleanup_orphaned_fragments(Path(effective_target), for_job=job.id)
                 return False
 
             success = (ret_code == 0)
 
-            frag_groups = find_fragment_groups(Path(effective_target), for_job=job.id)
-            if frag_groups and not job.is_cancelled.is_set():
-                for base_name, frags in frag_groups.items():
-                    merged_path = merge_fragment_group(
-                        directory=Path(effective_target),
-                        base_name=base_name,
-                        frags=frags,
-                        output_title=job.display_title,
-                        job=job,
-                        on_progress=on_progress,
-                    )
-                    if merged_path and merged_path.exists():
-                        job.saved_filename = merged_path.name
+            if not success and not job.is_cancelled.is_set():
+                if capture_logger.last_error and capture_logger.thumbnail_only:
+                    out_file = existing_output(job, effective_target)
+                    if out_file is not None:
+                        job.saved_filename = out_file.name
+                        job.output_path = str(out_file)
                         success = True
+                elif capture_logger.http_403:
+                    return run_subprocess_download(
+                        job, config, archive_path=archive_path, on_progress=on_progress
+                    )
+
+            if success:
+                job.was_archive_skipped = capture_logger.archive_skipped
+                success = confirm_output(job, effective_target)
 
             if success:
                 job.status = "COMPLETED"
                 job.progress_pct = 100.0
-                # Detect "already downloaded" archive skips logged by yt-dlp
-                if any("has already been recorded in the archive" in str(m) for m in capture_logger.messages):
-                    job.was_archive_skipped = True
                 if on_progress:
                     on_progress(job)
             else:
                 job.status = "FAILED"
-                job.error_message = f"yt-dlp returned error code {ret_code}"
+                job.error_message = (
+                    job.error_message or capture_logger.last_error or f"yt-dlp returned error code {ret_code}"
+                )
 
             return success
 
     except _CancelledError:
         job.status = "CANCELLED"
-        cleanup_orphaned_fragments(Path(effective_target), for_job=job.id)
         return False
     except Exception as e:
         if job.is_cancelled.is_set():
             job.status = "CANCELLED"
-            cleanup_orphaned_fragments(Path(effective_target), for_job=job.id)
             return False
+        if _is_nonfatal_thumbnail_error([str(e)]):
+            out_file = existing_output(job, effective_target)
+            if out_file is not None:
+                job.saved_filename = out_file.name
+                job.output_path = str(out_file)
+                job.status = "COMPLETED"
+                job.progress_pct = 100.0
+                if on_progress:
+                    on_progress(job)
+                return True
         # Fall back to subprocess engine if native mode hit an edge case
         try:
             return run_subprocess_download(job, config, archive_path=archive_path, on_progress=on_progress)
         except Exception as sub_e:
             job.status = "FAILED"
             job.error_message = str(sub_e)
-            cleanup_orphaned_fragments(Path(effective_target), for_job=job.id)
             return False
     finally:
         job.finish_time = time.time()

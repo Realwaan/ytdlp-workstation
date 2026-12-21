@@ -8,6 +8,7 @@ files are indexed directly in native Rust heap memory with zero Python string al
 
 __all__ = ["HistoryManager"]
 
+import os
 import json
 import threading
 from pathlib import Path
@@ -32,10 +33,11 @@ class HistoryManager:
             and rust_core is not None
             and hasattr(rust_core, "RustArchiveIndex")
         ):
-            self._rust_archive = rust_core.RustArchiveIndex(str(self.archive_file), True)
+            self._rust_archive = rust_core.RustArchiveIndex(str(self.archive_file), False)
             self._archive_cache: Any = self._rust_archive
             self._archive_index: Dict[str, str] = {}
         else:
+            self._archive_synced_len: int = 0
             self._archive_cache = self._load_archive_cache()
             # O(1) index: video_id (everything after the first space) -> full entry string
             self._archive_index = self._build_archive_index(self._archive_cache)
@@ -78,24 +80,49 @@ class HistoryManager:
 
     def _load_archive_cache(self) -> Set[str]:
         cache: Set[str] = set()
-        had_generic = False
-        if self.archive_file.exists():
-            try:
-                with open(self.archive_file, "r", encoding="utf-8", errors="ignore") as f:
-                    for line in f:
-                        line = line.strip()
-                        if line and not line.startswith("#"):
-                            if line.startswith("generic "):
-                                had_generic = True
-                                continue
-                            cache.add(line)
-                if had_generic:
-                    with open(self.archive_file, "w", encoding="utf-8") as f:
-                        for item in sorted(cache):
-                            f.write(item + "\n")
-            except Exception:
-                pass
+        # The archive is shared with yt-dlp. Filter locally without rewriting it.
+        try:
+            with self.archive_file.open("rb") as source:
+                for raw in source:
+                    line = raw.decode("utf-8", errors="ignore").strip()
+                    if line and not line.startswith(("#", "generic ")):
+                        cache.add(line)
+                self._archive_synced_len = source.tell()
+        except OSError:
+            self._archive_synced_len = 0
         return cache
+
+    def _sync_python_archive_from_disk(self) -> None:
+        """Incrementally index lines appended to archive.txt by external processes (pure-Python parity)."""
+        try:
+            if not self.archive_file.exists():
+                return
+            disk_len = self.archive_file.stat().st_size
+            if disk_len == self._archive_synced_len:
+                return
+            if disk_len < self._archive_synced_len:
+                self._archive_synced_len = 0
+                self._archive_cache = self._load_archive_cache()
+                self._archive_index = self._build_archive_index(self._archive_cache)
+                return
+            with open(self.archive_file, "rb") as f:
+                f.seek(self._archive_synced_len)
+                tail = f.read()
+            # A concurrent writer may still be appending the last record.
+            tail = tail[:tail.rfind(b"\n") + 1]
+            self._archive_synced_len += len(tail)
+            for raw_line in tail.decode("utf-8", errors="ignore").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or line.startswith("generic "):
+                    continue
+                if line not in self._archive_cache:
+                    self._archive_cache.add(line)
+                    parts = line.split(maxsplit=1)
+                    vid = parts[1].strip() if len(parts) == 2 else parts[0]
+                    if vid:
+                        self._archive_index[vid] = line
+        except Exception:
+            pass
 
     @staticmethod
     def _build_archive_index(cache: Set[str]) -> Dict[str, str]:
@@ -109,14 +136,21 @@ class HistoryManager:
 
     def save_history(self) -> bool:
         with self.lock:
+            temp_file = self.history_file.with_name(
+                f"{self.history_file.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
             try:
+                self.history_file.parent.mkdir(parents=True, exist_ok=True)
                 trimmed = self._history[-250:]
-                temp_file = self.history_file.with_suffix(".tmp")
                 with open(temp_file, "w", encoding="utf-8") as f:
                     json.dump(trimmed, f, indent=2)
                 temp_file.replace(self.history_file)
                 return True
             except Exception:
+                try:
+                    temp_file.unlink(missing_ok=True)
+                except Exception:
+                    pass
                 return False
 
     def add_entry(self, entry: Dict[str, Any]) -> None:
@@ -129,19 +163,26 @@ class HistoryManager:
             pass
 
     def get_entries(self, limit: int = 20, search: Optional[str] = None) -> List[Dict[str, Any]]:
-        # Prefer in-memory history (this session's additions) over the shared
-        # global SQLite DB so each HistoryManager instance is isolated.
+        # Prefer in-memory history (this session's additions, newest-first) over the
+        # shared global SQLite DB so each HistoryManager instance is isolated.
+        needle = search.strip().lower() if search else ""
         with self.lock:
             if self._history:
-                return self._history[-limit:]
+                items = list(reversed(self._history))
+                if needle:
+                    items = [
+                        e for e in items
+                        if needle in str(e.get("title", "")).lower()
+                        or needle in str(e.get("url", "")).lower()
+                    ]
+                return items[:limit] if limit > 0 else []
         try:
             db_entries = DB.get_history(limit=limit, search=search)
             if db_entries:
                 return db_entries
         except Exception:
             pass
-        with self.lock:
-            return self._history[-limit:]
+        return []
 
     def clear_history(self) -> None:
         with self.lock:
@@ -154,7 +195,14 @@ class HistoryManager:
 
     def get_archive_count(self) -> int:
         """Return total number of archived items."""
+        if self._rust_archive is not None:
+            try:
+                self._rust_archive.sync_from_disk()
+            except Exception:
+                pass
+            return len(self._rust_archive)
         with self.lock:
+            self._sync_python_archive_from_disk()
             return len(self._archive_cache)
 
     def clear_archive(self) -> None:
@@ -165,6 +213,7 @@ class HistoryManager:
             else:
                 self._archive_cache.clear()
                 self._archive_index.clear()
+                self._archive_synced_len = 0
             if self.archive_file.exists():
                 try:
                     self.archive_file.unlink()
@@ -176,13 +225,18 @@ class HistoryManager:
             pass
 
     def is_archived(self, video_id: str) -> bool:
-        """Check if an ID exists in the download archive (O(1) index lookup)."""
+        """Check if an ID exists in the download archive (O(1) index lookup + incremental disk sync)."""
         video_id = video_id.strip()
         if not video_id:
             return False
         if self._rust_archive is not None:
+            try:
+                self._rust_archive.sync_from_disk()
+            except Exception:
+                pass
             return bool(self._rust_archive.is_archived(video_id))
         with self.lock:
+            self._sync_python_archive_from_disk()
             return video_id in self._archive_index
 
     def add_archive_entry(self, extractor: str, video_id: str, title: Optional[str] = None) -> None:
@@ -204,6 +258,7 @@ class HistoryManager:
                     try:
                         with open(self.archive_file, "a", encoding="utf-8") as f:
                             f.write(entry_str + "\n")
+                        self._sync_python_archive_from_disk()
                     except Exception:
                         pass
         try:

@@ -78,7 +78,8 @@ def test_stall_watchdog_disabled_with_zero_timeout(tmp_path):
     config = make_config(download_dir=str(tmp_path))
     config["stall_timeout"] = 0
 
-    lines = ["PROGRESS|P=50.0|D=5MB|T=10MB|S=1.0MB/s|E=00:05|F=1/2"]
+    (tmp_path / "movie.mp4").write_bytes(b"video")
+    lines = ["[download] Destination: movie.mp4", "PROGRESS|P=50.0|D=5MB|T=10MB|S=1.0MB/s|E=00:05|F=1/2"]
     fake_proc = _FakeProc(lines=lines, returncode=0)
 
     with patch(

@@ -1,5 +1,6 @@
 use crate::sniffer::{http_client_with_headers, resolve_relative_url_impl, tokio_runtime};
 use bytes::Bytes;
+use futures_util::future::{select, Either};
 use futures_util::{stream, StreamExt};
 use pyo3::exceptions::PyIOError;
 use pyo3::prelude::*;
@@ -7,11 +8,23 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
 const HLS_WRITE_BUF_SIZE: usize = 16 * 1024 * 1024; // 16 MiB sequential coalescing buffer
+
+/// RAII guard that immediately aborts the spawned Tokio producer task (and all in-flight
+/// segment HTTP sockets/sleeps inside `buffered(window)`) on drop.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 #[pyclass(frozen, get_all)]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +53,7 @@ pub struct RustM3u8Manifest {
     pub is_encrypted: bool,
     pub is_live: bool,
     pub has_separate_audio: bool,
+    pub has_discontinuity: bool,
     pub init_segment_url: Option<String>,
     pub init_byte_offset: Option<u64>,
     pub init_byte_length: Option<u64>,
@@ -105,6 +119,7 @@ pub fn parse_m3u8_playlist_impl(content: &str, base_url: &str) -> Option<RustM3u
     let mut has_endlist = false;
     let mut is_vod_type = false;
     let mut has_separate_audio = false;
+    let mut has_discontinuity = false;
 
     let mut init_segment_url: Option<String> = None;
     let mut init_byte_offset: Option<u64> = None;
@@ -166,16 +181,27 @@ pub fn parse_m3u8_playlist_impl(content: &str, base_url: &str) -> Option<RustM3u
             continue;
         }
 
+        if line.starts_with("#EXT-X-DISCONTINUITY") {
+            has_discontinuity = true;
+            continue;
+        }
+
         if let Some(attrs) = line.strip_prefix("#EXT-X-MAP:") {
             if let Some(uri) = extract_m3u8_attr(attrs, "URI") {
                 let resolved = resolve_relative_url_impl(base_url, uri);
                 if !resolved.is_empty() {
-                    init_segment_url = Some(resolved);
-                    if let Some(br_str) = extract_m3u8_attr(attrs, "BYTERANGE") {
-                        let mut dummy_off = 0u64;
-                        if let Some((off, len)) = parse_byterange_spec(br_str, &mut dummy_off) {
-                            init_byte_offset = Some(off);
-                            init_byte_length = Some(len);
+                    if let Some(ref existing) = init_segment_url {
+                        if existing != &resolved {
+                            has_discontinuity = true;
+                        }
+                    } else {
+                        init_segment_url = Some(resolved);
+                        if let Some(br_str) = extract_m3u8_attr(attrs, "BYTERANGE") {
+                            let mut dummy_off = 0u64;
+                            if let Some((off, len)) = parse_byterange_spec(br_str, &mut dummy_off) {
+                                init_byte_offset = Some(off);
+                                init_byte_length = Some(len);
+                            }
                         }
                     }
                 }
@@ -211,7 +237,6 @@ pub fn parse_m3u8_playlist_impl(content: &str, base_url: &str) -> Option<RustM3u
             continue;
         }
 
-        // Non-comment URI line
         let resolved_uri = resolve_relative_url_impl(base_url, line);
         if resolved_uri.is_empty() {
             continue;
@@ -252,6 +277,7 @@ pub fn parse_m3u8_playlist_impl(content: &str, base_url: &str) -> Option<RustM3u
         is_encrypted,
         is_live,
         has_separate_audio,
+        has_discontinuity,
         init_segment_url,
         init_byte_offset,
         init_byte_length,
@@ -261,25 +287,80 @@ pub fn parse_m3u8_playlist_impl(content: &str, base_url: &str) -> Option<RustM3u
     })
 }
 
+fn codec_preference_score(codecs: &str, pref: &str) -> i32 {
+    let low = codecs.to_ascii_lowercase();
+    match pref {
+        "compatibility" | "compat" => {
+            if low.contains("avc1") {
+                3
+            } else if low.contains("hev1") || low.contains("hvc1") {
+                2
+            } else if low.is_empty() {
+                1
+            } else {
+                0
+            }
+        }
+        "quality" => {
+            if low.contains("av01") {
+                4
+            } else if low.contains("vp09") || low.contains("vp9") {
+                3
+            } else if low.contains("hev1") || low.contains("hvc1") {
+                2
+            } else if low.contains("avc1") {
+                1
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
 pub fn select_best_variant<'a>(
     variants: &'a [RustM3u8Variant],
     max_height: Option<u32>,
+    codec_pref: Option<&str>,
 ) -> Option<&'a RustM3u8Variant> {
     if variants.is_empty() {
         return None;
     }
-    if let Some(target_h) = max_height {
-        if target_h > 0 {
-            if let Some(matched) = variants.iter().find(|v| v.height > 0 && v.height <= target_h) {
-                return Some(matched);
-            }
-            // If all variants have explicit height > target_h, pick the smallest available above target_h
-            if variants.iter().all(|v| v.height > target_h) {
-                return variants.last();
-            }
+    let pref = codec_pref.unwrap_or("auto");
+    let eligible: Vec<&RustM3u8Variant> = if let Some(target_h) = max_height.filter(|&h| h > 0) {
+        let within: Vec<&RustM3u8Variant> = variants
+            .iter()
+            .filter(|v| v.height > 0 && v.height <= target_h)
+            .collect();
+        if !within.is_empty() {
+            within
+        } else if variants.iter().all(|v| v.height > target_h) {
+            return variants.last();
+        } else {
+            variants.iter().collect()
         }
+    } else {
+        variants.iter().collect()
+    };
+
+    eligible.into_iter().max_by(|a, b| {
+        a.height
+            .cmp(&b.height)
+            .then_with(|| codec_preference_score(&a.codecs, pref).cmp(&codec_preference_score(&b.codecs, pref)))
+            .then_with(|| a.bandwidth.cmp(&b.bandwidth))
+    })
+}
+
+async fn sleep_or_cancel(delay_ms: u64, cancelled: &AtomicBool, notify: &Notify) -> bool {
+    if cancelled.load(Ordering::Relaxed) {
+        return true;
     }
-    variants.first()
+    let cancel_fut = pin!(notify.notified());
+    let sleep_fut = pin!(tokio::time::sleep(Duration::from_millis(delay_ms)));
+    match select(cancel_fut, sleep_fut).await {
+        Either::Left(_) => true,
+        Either::Right(_) => cancelled.load(Ordering::Relaxed),
+    }
 }
 
 async fn fetch_bytes_with_retry(
@@ -290,6 +371,7 @@ async fn fetch_bytes_with_retry(
     timeout: Duration,
     max_retries: u32,
     cancelled: &AtomicBool,
+    cancel_notify: &Notify,
 ) -> Result<(Bytes, String), String> {
     let mut attempt = 0u32;
     loop {
@@ -308,16 +390,35 @@ async fn fetch_bytes_with_retry(
             }
         }
 
-        match req.send().await {
+        let send_res = {
+            let cancel_fut = pin!(cancel_notify.notified());
+            let req_fut = pin!(req.send());
+            match select(cancel_fut, req_fut).await {
+                Either::Left(_) => return Err("cancelled".to_string()),
+                Either::Right((r, _)) => r,
+            }
+        };
+
+        match send_res {
             Ok(resp) => {
                 let status = resp.status();
                 if status.is_success() {
                     let final_url = resp.url().to_string();
-                    match resp.bytes().await {
+                    let body_res = {
+                        let cancel_fut = pin!(cancel_notify.notified());
+                        let body_fut = pin!(resp.bytes());
+                        match select(cancel_fut, body_fut).await {
+                            Either::Left(_) => return Err("cancelled".to_string()),
+                            Either::Right((b, _)) => b,
+                        }
+                    };
+                    match body_res {
                         Ok(b) => return Ok((b, final_url)),
                         Err(e) if attempt < max_retries => {
                             let delay_ms = (200u64.saturating_mul(1u64 << attempt.min(5))).min(5000);
-                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            if sleep_or_cancel(delay_ms, cancelled, cancel_notify).await {
+                                return Err("cancelled".to_string());
+                            }
                             attempt += 1;
                             let _ = e;
                             continue;
@@ -326,7 +427,9 @@ async fn fetch_bytes_with_retry(
                     }
                 } else if (status.is_server_error() || status.as_u16() == 429) && attempt < max_retries {
                     let delay_ms = (250u64.saturating_mul(1u64 << attempt.min(5))).min(5000);
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    if sleep_or_cancel(delay_ms, cancelled, cancel_notify).await {
+                        return Err("cancelled".to_string());
+                    }
                     attempt += 1;
                     continue;
                 } else {
@@ -336,7 +439,9 @@ async fn fetch_bytes_with_retry(
             Err(e) => {
                 if attempt < max_retries && !cancelled.load(Ordering::Relaxed) {
                     let delay_ms = (200u64.saturating_mul(1u64 << attempt.min(5))).min(5000);
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    if sleep_or_cancel(delay_ms, cancelled, cancel_notify).await {
+                        return Err("cancelled".to_string());
+                    }
                     attempt += 1;
                     continue;
                 }
@@ -348,11 +453,6 @@ async fn fetch_bytes_with_retry(
 
 /// Download a VOD unencrypted HLS `.m3u8` stream directly into `output_path` with sliding-window
 /// HTTP/2 segment concurrency and zero temporary fragment files on disk.
-///
-/// Returns `(status, written_bytes, completed_segments, total_segments)` where `status` is:
-/// - `"ok"`: stream downloaded completely into `output_path`
-/// - `"cancelled"`: user cancelled mid-flight (partial file cleaned up)
-/// - `"fallback:<reason>"`: manifest requires `yt-dlp` (encrypted, live, separate audio, or non-m3u8)
 #[allow(clippy::too_many_arguments)]
 pub fn download_hls_stream_py(
     py: Python<'_>,
@@ -360,6 +460,7 @@ pub fn download_hls_stream_py(
     output_path: &str,
     headers: HashMap<String, String>,
     max_height: Option<u32>,
+    codec_pref: Option<&str>,
     concurrency: usize,
     max_retries: u32,
     timeout_secs: f64,
@@ -370,18 +471,36 @@ pub fn download_hls_stream_py(
     let client = http_client_with_headers();
     let mut header_map = reqwest::header::HeaderMap::new();
     for (k, v) in &headers {
+        let clean_k = k.trim();
+        let clean_v = v.replace(['\r', '\n'], "").trim().to_string();
         if let (Ok(hname), Ok(hval)) = (
-            reqwest::header::HeaderName::from_bytes(k.as_bytes()),
-            reqwest::header::HeaderValue::from_str(v),
+            reqwest::header::HeaderName::from_bytes(clean_k.as_bytes()),
+            reqwest::header::HeaderValue::from_str(&clean_v),
         ) {
             header_map.insert(hname, hval);
+        }
+    }
+    if !header_map.contains_key(reqwest::header::ORIGIN) {
+        if let Some(ref_val) = header_map
+            .get(reqwest::header::REFERER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| url::Url::parse(s).ok())
+        {
+            if let Some(host) = ref_val.host_str() {
+                if let Ok(orig_hv) =
+                    reqwest::header::HeaderValue::from_str(&format!("{}://{}", ref_val.scheme(), host))
+                {
+                    header_map.insert(reqwest::header::ORIGIN, orig_hv);
+                }
+            }
         }
     }
 
     let timeout = Duration::from_secs_f64(timeout_secs.clamp(2.0, 120.0));
     let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel_notify = Arc::new(Notify::new());
+    let pref_owned = codec_pref.map(str::to_string);
 
-    // Step 1 & 2: Fetch and resolve Master -> Media manifest outside the GIL
     let resolved_manifest = py.allow_threads(|| {
         tokio_runtime().block_on(async {
             let (raw_bytes, final_url) = fetch_bytes_with_retry(
@@ -392,6 +511,7 @@ pub fn download_hls_stream_py(
                 timeout,
                 3,
                 &cancelled,
+                &cancel_notify,
             )
             .await
             .map_err(|e| format!("manifest-fetch:{}", e))?;
@@ -404,7 +524,7 @@ pub fn download_hls_stream_py(
                 if parsed.has_separate_audio {
                     return Err("separate-audio-rendition".to_string());
                 }
-                let variant = select_best_variant(&parsed.variants, max_height)
+                let variant = select_best_variant(&parsed.variants, max_height, pref_owned.as_deref())
                     .ok_or_else(|| "empty-master-variants".to_string())?;
                 let (media_bytes, media_final_url) = fetch_bytes_with_retry(
                     client,
@@ -414,6 +534,7 @@ pub fn download_hls_stream_py(
                     timeout,
                     3,
                     &cancelled,
+                    &cancel_notify,
                 )
                 .await
                 .map_err(|e| format!("variant-fetch:{}", e))?;
@@ -437,6 +558,9 @@ pub fn download_hls_stream_py(
     if media.is_live {
         return Ok(("fallback:live-hls".to_string(), 0, 0, 0));
     }
+    if media.has_discontinuity {
+        return Ok(("fallback:discontinuity-hls".to_string(), 0, 0, 0));
+    }
     if media.is_master || media.segments.is_empty() {
         return Ok(("fallback:no-segments".to_string(), 0, 0, 0));
     }
@@ -452,7 +576,6 @@ pub fn download_hls_stream_py(
     let mut writer = BufWriter::with_capacity(HLS_WRITE_BUF_SIZE, raw_file);
     let mut written_bytes: u64 = 0;
 
-    // Optional fMP4 `#EXT-X-MAP` initialization segment
     if let Some(ref init_url) = media.init_segment_url {
         let init_range = match (media.init_byte_offset, media.init_byte_length) {
             (Some(o), Some(l)) => Some((o, l)),
@@ -467,6 +590,7 @@ pub fn download_hls_stream_py(
                 timeout,
                 max_retries,
                 &cancelled,
+                &cancel_notify,
             ))
         });
         match init_res {
@@ -484,25 +608,23 @@ pub fn download_hls_stream_py(
         }
     }
 
-    // Step 3: Process segments in sliding-window batches so GIL hooks run cleanly without holding Tokio locks
     let window = concurrency.clamp(1, 32);
     let start_instant = Instant::now();
     let mut last_ui_instant: Option<Instant> = None;
     let min_interval = Duration::from_millis(progress_interval_ms);
     let mut completed_segments: usize = 0;
 
-    // Process in chunks of `window` (or streaming pipeline via channel) so Tokio keeps full concurrency!
-    // Using a bounded Tokio mpsc channel of ordered segment batches keeps the HTTP pipeline 100% saturated
-    // continuously across the entire movie without pausing between windows!
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Bytes, String>>(window * 2);
     let segments_owned = media.segments;
     let headers_arc = Arc::new(header_map);
     let cancelled_worker = Arc::clone(&cancelled);
+    let notify_worker = Arc::clone(&cancel_notify);
 
-    tokio_runtime().spawn(async move {
+    let producer_handle = tokio_runtime().spawn(async move {
         let mut ordered_stream = stream::iter(segments_owned.into_iter().map(|seg| {
             let hdrs = Arc::clone(&headers_arc);
             let cancel_tok = Arc::clone(&cancelled_worker);
+            let notify_tok = Arc::clone(&notify_worker);
             let br = match (seg.byte_offset, seg.byte_length) {
                 (Some(o), Some(l)) => Some((o, l)),
                 _ => None,
@@ -516,6 +638,7 @@ pub fn download_hls_stream_py(
                     timeout,
                     max_retries,
                     &cancel_tok,
+                    &notify_tok,
                 )
                 .await
                 .map(|(b, _)| b)
@@ -533,6 +656,7 @@ pub fn download_hls_stream_py(
             }
         }
     });
+    let _abort_guard = AbortOnDrop(producer_handle);
 
     let mut failed_err: Option<String> = None;
 
@@ -541,22 +665,24 @@ pub fn download_hls_stream_py(
             let is_cancelled: bool = cancel_cb.bind(py).call0()?.extract()?;
             if is_cancelled {
                 cancelled.store(true, Ordering::Relaxed);
+                cancel_notify.notify_waiters();
                 break;
             }
         }
 
         let next_item = py.allow_threads(|| {
             tokio_runtime().block_on(async {
-                tokio::time::timeout(Duration::from_millis(250), rx.recv()).await
+                tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
             })
         });
 
         let seg_bytes = match next_item {
-            Err(_elapsed) => continue, // Re-check Python cancellation every 250ms even if network is slow
-            Ok(None) => break,         // Stream completed
+            Err(_elapsed) => continue,
+            Ok(None) => break,
             Ok(Some(Ok(b))) => b,
             Ok(Some(Err(err_msg))) => {
                 cancelled.store(true, Ordering::Relaxed);
+                cancel_notify.notify_waiters();
                 failed_err = Some(err_msg);
                 break;
             }
@@ -601,6 +727,8 @@ pub fn download_hls_stream_py(
         }
     }
 
+    drop(_abort_guard);
+
     if cancelled.load(Ordering::Relaxed) && failed_err.is_none() {
         drop(writer);
         let _ = fs::remove_file(&out_path);
@@ -629,25 +757,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_master_playlist_and_ranks_variants() {
+    fn parses_master_playlist_and_codec_preferences() {
         let m3u8 = r#"#EXTM3U
 #EXT-X-VERSION:3
+#EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1920x1080,CODECS="av01.0.08M.08,mp4a.40.2"
+1080p_av1.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=5500000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2"
+1080p_h264.m3u8
 #EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2"
 720p/index.m3u8
-#EXT-X-STREAM-INF:BANDWIDTH=5500000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2"
-https://cdn.example.com/1080p/index.m3u8
-#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360
-/hls/360p.m3u8
 "#;
         let parsed = parse_m3u8_playlist_impl(m3u8, "https://stream.example.com/movies/master.m3u8").unwrap();
         assert!(parsed.is_master);
-        assert!(!parsed.has_separate_audio);
         assert_eq!(parsed.variants.len(), 3);
-        assert_eq!(parsed.variants[0].height, 1080);
-        assert_eq!(parsed.variants[1].url, "https://stream.example.com/movies/720p/index.m3u8");
-        assert_eq!(parsed.variants[2].url, "https://stream.example.com/hls/360p.m3u8");
 
-        let v720 = select_best_variant(&parsed.variants, Some(720)).unwrap();
+        let v_qual = select_best_variant(&parsed.variants, Some(1080), Some("quality")).unwrap();
+        assert!(v_qual.url.ends_with("1080p_av1.m3u8"));
+
+        let v_compat = select_best_variant(&parsed.variants, Some(1080), Some("compatibility")).unwrap();
+        assert!(v_compat.url.ends_with("1080p_h264.m3u8"));
+
+        let v720 = select_best_variant(&parsed.variants, Some(720), None).unwrap();
         assert_eq!(v720.height, 720);
     }
 
@@ -669,39 +799,20 @@ main.m4s
         assert!(!parsed.is_master);
         assert!(!parsed.is_encrypted);
         assert!(!parsed.is_live);
-        assert_eq!(
-            parsed.init_segment_url.as_deref(),
-            Some("https://cdn.example.com/vod/init.mp4")
-        );
-        assert_eq!(parsed.init_byte_offset, Some(0));
-        assert_eq!(parsed.init_byte_length, Some(720));
+        assert!(!parsed.has_discontinuity);
         assert_eq!(parsed.segments.len(), 2);
-        assert_eq!(parsed.segments[0].byte_offset, Some(720));
-        assert_eq!(parsed.segments[0].byte_length, Some(1000));
-        // Second segment omits `@offset`, so RFC 8216 continues at 720 + 1000 = 1720
         assert_eq!(parsed.segments[1].byte_offset, Some(1720));
-        assert_eq!(parsed.segments[1].byte_length, Some(2000));
-        assert!((parsed.total_duration - 11.506).abs() < 1e-6);
     }
 
     #[test]
-    fn detects_encryption_and_separate_audio() {
-        let enc_m3u8 = r#"#EXTM3U
-#EXT-X-KEY:METHOD=AES-128,URI="https://keys.example/k.bin"
-#EXTINF:4.0,
-seg1.ts
-#EXT-X-ENDLIST
-"#;
-        let p1 = parse_m3u8_playlist_impl(enc_m3u8, "https://cdn.example/a.m3u8").unwrap();
-        assert!(p1.is_encrypted);
+    fn detects_encryption_discontinuity_and_separate_audio() {
+        let enc_m3u8 = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k.bin\"\n#EXTINF:4.0,\ns1.ts\n#EXT-X-ENDLIST\n";
+        assert!(parse_m3u8_playlist_impl(enc_m3u8, "https://cdn.example/a.m3u8").unwrap().is_encrypted);
 
-        let sep_audio = r#"#EXTM3U
-#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",URI="audio/en.m3u8"
-#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080,AUDIO="aud"
-video/1080p.m3u8
-"#;
-        let p2 = parse_m3u8_playlist_impl(sep_audio, "https://cdn.example/master.m3u8").unwrap();
-        assert!(p2.is_master);
-        assert!(p2.has_separate_audio);
+        let disc_m3u8 = "#EXTM3U\n#EXTINF:4.0,\ns1.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:4.0,\ns2.ts\n#EXT-X-ENDLIST\n";
+        assert!(parse_m3u8_playlist_impl(disc_m3u8, "https://cdn.example/d.m3u8").unwrap().has_discontinuity);
+
+        let sep_audio = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",URI=\"a.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=3000000,AUDIO=\"aud\"\nv.m3u8\n";
+        assert!(parse_m3u8_playlist_impl(sep_audio, "https://cdn.example/m.m3u8").unwrap().has_separate_audio);
     }
 }

@@ -9,7 +9,7 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Semaphore;
 use url::Url;
 
-const USER_AGENT_DESKTOP: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+const USER_AGENT_DESKTOP: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 const MAX_SNIFF_HTML_BYTES: usize = 2 * 1024 * 1024; // Cap HTML body read at 2 MiB per page
 
 #[pyclass(frozen, get_all)]
@@ -87,7 +87,7 @@ fn regexes() -> &'static SnifferRegexes {
         )
         .expect("valid video_src regex"),
         player_script: Regex::new(
-            r#"(?i)(?:file|source|src|url)\s*:\s*["'](https?://[^"']+\.(?:mp4|m3u8|webm|mpd)(?:\?[^"']*)?)["']"#,
+            r#"(?i)["']?(?:file|source|src|url|playUrl|videoUrl|mp4Url|streamUrl|m3u8Url|hlsUrl)["']?\s*:\s*["'](https?(?::|\\u002[fF]|\\/)[^"'\s]+\.(?:mp4|m3u8|webm|mpd)(?:\?[^"']*)?)["']"#,
         )
         .expect("valid player_script regex"),
     })
@@ -173,8 +173,16 @@ fn is_m3u8_url(url: &str) -> bool {
 
 #[inline]
 fn is_webpage_extension(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    lower.ends_with(".html") || lower.ends_with(".htm") || lower.ends_with(".php")
+    let base = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
+    base.ends_with(".html")
+        || base.ends_with(".htm")
+        || base.ends_with(".php")
+        || base.ends_with(".asp")
+        || base.ends_with(".aspx")
 }
 
 /// Extract all unique embedded media streams from raw HTML in priority order.
@@ -248,10 +256,15 @@ pub fn extract_all_media_from_html_impl(html: &str, page_url: &str) -> Vec<RustS
         }
     }
 
-    // 4. Inline player configs (JWPlayer, VideoJS, Hls.js)
+    // 4. Inline player configs & SSR/Next.js JSON states (JWPlayer, VideoJS, Hls.js, Next.js)
     for caps in rx.player_script.captures_iter(html) {
         if let Some(m) = caps.get(1) {
-            let cand = resolve_relative_url_impl(page_url, m.as_str());
+            let unescaped = m
+                .as_str()
+                .replace("\\u002F", "/")
+                .replace("\\u002f", "/")
+                .replace("\\/", "/");
+            let cand = resolve_relative_url_impl(page_url, &unescaped);
             push_unique(cand, clean_title.clone(), "player-config");
         }
     }
@@ -295,26 +308,35 @@ fn http_client() -> &'static reqwest::Client {
     http_client_with_headers()
 }
 
-async fn sniff_single_async(page_url: String, timeout: Duration) -> Option<RustSniffedMedia> {
+async fn sniff_all_async(page_url: String, timeout: Duration) -> Vec<RustSniffedMedia> {
     if !page_url.starts_with("http://") && !page_url.starts_with("https://") {
-        return None;
+        return Vec::new();
     }
 
-    let resp = http_client()
+    let mut req = http_client()
         .get(&page_url)
         .header(
             reqwest::header::ACCEPT,
-            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         )
         .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-        .timeout(timeout)
-        .send()
-        .await
-        .ok()?;
-
-    if !resp.status().is_success() {
-        return None;
+        .header("Sec-Fetch-Dest", "document")
+        .header("Sec-Fetch-Mode", "navigate")
+        .header("Sec-Fetch-Site", "none")
+        .header("Sec-Fetch-User", "?1")
+        .header(reqwest::header::UPGRADE_INSECURE_REQUESTS, "1");
+    if let Ok(parsed) = Url::parse(&page_url) {
+        if let Some(host) = parsed.host_str() {
+            req = req.header(
+                reqwest::header::REFERER,
+                format!("{}://{}/", parsed.scheme(), host),
+            );
+        }
     }
+    let resp = match req.timeout(timeout).send().await {
+        Ok(r) if r.status().is_success() => r,
+        _ => return Vec::new(),
+    };
 
     let final_url = resp.url().to_string();
     let content_type = resp
@@ -330,16 +352,15 @@ async fn sniff_single_async(page_url: String, timeout: Duration) -> Option<RustS
         || content_type.contains("application/x-mpegurl")
     {
         let m3u8 = content_type.contains("mpegurl") || is_m3u8_url(&final_url);
-        return Some(RustSniffedMedia {
+        return vec![RustSniffedMedia {
             media_url: final_url,
             title: "Direct Video Stream".to_string(),
             referer: page_url,
             source_type: "direct-header".to_string(),
             is_m3u8: m3u8,
-        });
+        }];
     }
 
-    // Stream response chunks up to MAX_SNIFF_HTML_BYTES so huge non-HTML bodies never exhaust memory
     let mut body_bytes = Vec::with_capacity(64 * 1024);
     let mut stream = resp.bytes_stream();
     while let Some(chunk_res) = stream.next().await {
@@ -359,14 +380,25 @@ async fn sniff_single_async(page_url: String, timeout: Duration) -> Option<RustS
     }
 
     let html = String::from_utf8_lossy(&body_bytes);
-    extract_media_from_html_impl(&html, &page_url)
+    extract_all_media_from_html_impl(&html, &page_url)
 }
 
-/// Fetch a single webpage and sniff embedded media outside the GIL.
+async fn sniff_single_async(page_url: String, timeout: Duration) -> Option<RustSniffedMedia> {
+    sniff_all_async(page_url, timeout).await.into_iter().next()
+}
+
+/// Fetch a single webpage and sniff primary embedded media outside the GIL.
 pub fn sniff_webpage_impl(page_url: &str, timeout_secs: f64) -> Option<RustSniffedMedia> {
     let timeout = Duration::from_secs_f64(timeout_secs.clamp(0.5, 120.0));
     let url_owned = page_url.trim().to_string();
     tokio_runtime().block_on(sniff_single_async(url_owned, timeout))
+}
+
+/// Fetch a single webpage and sniff ALL embedded media streams outside the GIL.
+pub fn sniff_webpage_all_impl(page_url: &str, timeout_secs: f64) -> Vec<RustSniffedMedia> {
+    let timeout = Duration::from_secs_f64(timeout_secs.clamp(0.5, 120.0));
+    let url_owned = page_url.trim().to_string();
+    tokio_runtime().block_on(sniff_all_async(url_owned, timeout))
 }
 
 /// Fetch multiple webpages concurrently on Tokio's async HTTP pool, preserving input order.
@@ -486,6 +518,42 @@ pub fn fetch_urls_parallel_impl(
             out.push(h.await.ok().flatten());
         }
         out
+    })
+}
+
+/// Send an HTTP POST JSON payload on the pooled HTTP/2 client outside the GIL, returning status code.
+pub fn http_post_json_impl(
+    url: &str,
+    json_body: &str,
+    headers: HashMap<String, String>,
+    timeout_secs: f64,
+) -> Option<u16> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return None;
+    }
+    let timeout = Duration::from_secs_f64(timeout_secs.clamp(0.5, 60.0));
+    let body_owned = json_body.to_string();
+    let target = trimmed.to_string();
+
+    tokio_runtime().block_on(async move {
+        let mut req = http_client()
+            .post(&target)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body_owned)
+            .timeout(timeout);
+        for (k, v) in headers {
+            let ck = k.trim();
+            let cv = v.replace(['\r', '\n'], "").trim().to_string();
+            if let (Ok(hn), Ok(hv)) = (
+                reqwest::header::HeaderName::from_bytes(ck.as_bytes()),
+                reqwest::header::HeaderValue::from_str(&cv),
+            ) {
+                req = req.header(hn, hv);
+            }
+        }
+        let resp = req.send().await.ok()?;
+        Some(resp.status().as_u16())
     })
 }
 

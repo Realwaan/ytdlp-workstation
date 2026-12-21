@@ -12,16 +12,17 @@ demuxed-audio (`#EXT-X-MEDIA:TYPE=AUDIO`) manifests transparently to `yt-dlp`.
 from __future__ import annotations
 
 import hashlib
-import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
-from ..core.config import DEFAULT_DOWNLOAD_DIR, FFMPEG_EXE
+from ..core.config import DEFAULT_DOWNLOAD_DIR, parallel_fragments, speed_limit
 from ..core.state import DownloadJob
 from ..extractors.title_detector import detect_stream_title, extract_resolution_tag
 from ..utils.system import reset_console_title, sanitize_filename, set_console_title
 from .format_builder import _build_http_headers, _resolve_preset
+from .media_output import remux_and_publish
 from .rust_accel import is_rust_enabled, rust_core
 
 __all__ = [
@@ -84,7 +85,7 @@ def is_hls_turbo_candidate(job: DownloadJob, config: Dict[str, Any]) -> bool:
         return False
     if config.get("sponsorblock", False):
         return False
-    if config.get("speed_limit", "none") not in ("none", "", None):
+    if speed_limit(config):
         return False
     if config.get("browser_cookies", "none") not in ("none", "", None):
         return False
@@ -122,6 +123,10 @@ def _resolve_hls_target_mp4(job: DownloadJob, download_dir: Path) -> Path:
     candidate = download_dir / f"{stem}.mp4"
     if candidate.exists():
         candidate = download_dir / f"{stem} [{url_hash}].mp4"
+        index = 2
+        while candidate.exists():
+            candidate = download_dir / f"{stem} [{url_hash}] ({index}).mp4"
+            index += 1
     return candidate
 
 
@@ -129,7 +134,7 @@ def run_hls_turbo_download(
     job: DownloadJob,
     config: Dict[str, Any],
     on_progress: Optional[Callable[[DownloadJob], None]] = None,
-    concurrency: int = 16,
+    concurrency: Optional[int] = None,
 ) -> Optional[bool]:
     """
     Attempt to download `job.url` via the Rust Tokio HTTP/2 HLS Turbo engine.
@@ -146,6 +151,8 @@ def run_hls_turbo_download(
         job.status = "CANCELLED"
         return False
 
+    if concurrency is None:
+        concurrency = parallel_fragments(config)
     preset_id, _, _ = _resolve_preset(job, config)
     max_height = PRESET_MAX_HEIGHT.get(preset_id)
     download_dir = Path(job.target_dir or config.get("download_dir", DEFAULT_DOWNLOAD_DIR))
@@ -153,8 +160,19 @@ def run_hls_turbo_download(
 
     headers = _build_http_headers(job, config)
     final_mp4 = _resolve_hls_target_mp4(job, download_dir)
-    staging_file = final_mp4.with_suffix(".hls_part.ts")
+    final_mp4.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=final_mp4.parent, prefix=".hls-") as tmp:
+        try:
+            return _download_to_stage(
+                job, config, on_progress, concurrency, headers,
+                max_height, final_mp4, Path(tmp) / "stream.ts",
+            )
+        finally:
+            reset_console_title()
 
+
+def _download_to_stage(job, config, on_progress, concurrency, headers,
+                       max_height, final_mp4, staging_file):
     job.start_time = time.time()
     job.status = "DOWNLOADING"
 
@@ -192,11 +210,13 @@ def run_hls_turbo_download(
             on_progress(job)
 
     try:
+        codec_pref = str(config.get("codec_preference", "auto") or "auto")
         status_str, written_bytes, _, _ = rust_core.download_hls_stream(
             job.url,
             str(staging_file),
             headers,
             max_height,
+            codec_pref,
             concurrency,
             8,
             25.0,
@@ -205,17 +225,14 @@ def run_hls_turbo_download(
             _progress_hook,
         )
     except Exception:
-        staging_file.unlink(missing_ok=True)
         return None
 
     if status_str == "cancelled" or job.is_cancelled.is_set():
-        staging_file.unlink(missing_ok=True)
         job.status = "CANCELLED"
-        reset_console_title()
         return False
 
-    if status_str != "ok" or written_bytes == 0 or not staging_file.exists():
-        staging_file.unlink(missing_ok=True)
+    if (status_str != "ok" or written_bytes == 0 or not staging_file.is_file()
+            or staging_file.stat().st_size != written_bytes):
         return None
 
     # Remux raw MPEG-TS / fMP4 stream into fast-seeking MP4 container via FFmpeg (-c copy)
@@ -224,37 +241,12 @@ def run_hls_turbo_download(
     if on_progress:
         on_progress(job)
 
-    ffmpeg_bin = str(FFMPEG_EXE) if FFMPEG_EXE.exists() else "ffmpeg"
-    remuxed_ok = False
-    try:
-        res = subprocess.run(
-            [
-                ffmpeg_bin,
-                "-y",
-                "-loglevel",
-                "error",
-                "-i",
-                str(staging_file),
-                "-c",
-                "copy",
-                "-movflags",
-                "+faststart",
-                str(final_mp4),
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=False,
-        )
-        if res.returncode == 0 and final_mp4.exists() and final_mp4.stat().st_size > 0:
-            remuxed_ok = True
-            staging_file.unlink(missing_ok=True)
-    except Exception:
-        remuxed_ok = False
-
-    if not remuxed_ok:
-        # Keep raw stream directly as final_mp4 if FFmpeg isn't installed or stream is already fMP4
-        staging_file.replace(final_mp4)
+    final_mp4 = remux_and_publish(staging_file, final_mp4, job)
+    if final_mp4 is None:
+        if job.is_cancelled.is_set():
+            job.status = "CANCELLED"
+            return False
+        return None
 
     try:
         sz = final_mp4.stat().st_size
@@ -274,5 +266,4 @@ def run_hls_turbo_download(
     job.progress_pct = 100.0
     if on_progress:
         on_progress(job)
-    reset_console_title()
     return True

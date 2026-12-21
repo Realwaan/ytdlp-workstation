@@ -1,9 +1,9 @@
 @echo off
 setlocal enabledelayedexpansion
 
-:: YT-DLP Supercharged Workstation - Launcher v2.0
+:: YT-DLP Supercharged Workstation - Launcher v2.1
 :: Pure ASCII batch - no box-drawing or Unicode art (cmd.exe safe)
-title YT-DLP Supercharged Workstation v2.0
+title YT-DLP Supercharged Workstation v2.1
 chcp 65001 >nul
 cd /d "%~dp0"
 
@@ -19,7 +19,7 @@ set "VLINE=|"
 cls
 echo.
 echo  +-------------------------------------------------------------+
-echo  ^|              YT-DLP SUPERCHARGED WORKSTATION v2.0           ^|
+echo  ^|              YT-DLP SUPERCHARGED WORKSTATION v2.1           ^|
 echo  +-------------------------------------------------------------+
 echo.
 
@@ -113,6 +113,11 @@ if "!NEED_SETUP!"=="1" (
         exit /b 1
     )
 
+    if errorlevel 1 (
+        echo %X% Setup failed. Review the errors above.
+        pause
+        exit /b 1
+    )
     :: Re-detect Python after setup
     set "PYTHON_EXE="
     python -c "import sys" >nul 2>&1
@@ -133,8 +138,28 @@ if "!PYTHON_EXE!"=="" (
     exit /b 1
 )
 
+if exist "%USERPROFILE%\.cargo\bin" set "PATH=%USERPROFILE%\.cargo\bin;!PATH!"
+if exist "C:\msys64\ucrt64\bin" set "PATH=C:\msys64\ucrt64\bin;!PATH!"
+%PYTHON_EXE% -c "import ytdlp_rust_core as core; raise SystemExit(0 if core.__version__ == '0.3.0' else 1)" >nul 2>&1
+if !errorlevel! equ 0 (
+    echo   %OK% Native Rust Core ^(ytdlp_rust_core^) active
+) else (
+    where cargo >nul 2>&1
+    if !errorlevel! equ 0 (
+        echo   %BULLET% Rust toolchain detected - compiling ytdlp_rust_core...
+        call scripts\build_rust.bat
+        if errorlevel 1 (
+            set "YTDLP_WS_DISABLE_RUST=1"
+            echo   %BULLET% Optional Rust build failed. Using Python fallback.
+        )
+    ) else (
+        set "YTDLP_WS_DISABLE_RUST=1"
+        echo   %BULLET% Rust core unavailable. Using Python fallback.
+    )
+)
+
 echo.
-echo   %OK% All components ready. Launching workstation...
+echo   %OK% Launching workstation...
 echo   ------------------------------------------------------------
 echo.
 

@@ -25,6 +25,7 @@ __all__ = [
     "inspect_and_pick_formats",
 ]
 
+import re
 import sys
 import time
 import queue
@@ -328,6 +329,25 @@ def _read_line_fallback(prompt: str, state: AppState, history: bool, interruptib
             CONSOLE.end_prompt(commit=False)
 
 
+_URL_INPUT = re.compile(r"(?:https?|tps?)\\?://", re.IGNORECASE)
+_PASTE_NOTICE = "Link ignored at this menu. Choose an option or skip and paste at >>>."
+_PASTE_GAP = 0.12
+
+
+def _discard_url_paste(state: AppState) -> str:
+    """Consume a Windows Terminal paste through Enter or a gap in the key stream."""
+    deadline = time.monotonic() + _PASTE_GAP
+    while not state.stop_requested and time.monotonic() < deadline:
+        if not msvcrt.kbhit():
+            time.sleep(_POLL_SECS)
+            continue
+        ch = msvcrt.getwch()
+        if ch in ("\r", "\n", "\x03", "\x1b"):
+            return ch
+        deadline = time.monotonic() + _PASTE_GAP
+    return ""
+
+
 def read_single_choice(
     valid_chars: Set[str],
     default_val: str,
@@ -342,20 +362,44 @@ def read_single_choice(
     valid = {c.lower() for c in valid_chars}
 
     if not is_interactive():
-        try:
-            line = read_line(prompt, state)
-        except (KeyboardInterrupt, EOFError):
-            return "s"
-        line = (line or "").strip().lower()
-        return line if line else default_val
+        while not state.stop_requested:
+            try:
+                line = read_line(prompt, state)
+            except (KeyboardInterrupt, EOFError):
+                return "s"
+            line = (line or "").strip().lower()
+            if not _URL_INPUT.search(line):
+                return line if line else default_val
+            print(_PASTE_NOTICE)
+        return "s"
 
     CONSOLE.begin_prompt(prompt)
+    prefix_until = None
+    ignore_lf = False
     try:
         while not state.stop_requested:
             if not msvcrt.kbhit():
                 time.sleep(_POLL_SECS)
                 continue
             ch = msvcrt.getwch()
+            # Clipboard detection may already have opened the picker before
+            # the user pastes. Windows delivers "https://" as individual keys.
+            if ignore_lf and ch == "\n":
+                ignore_lf = False
+                continue
+            ignore_lf = False
+            if prefix_until is not None and ch.lower() == "t" and time.monotonic() < prefix_until:
+                prefix_until = None
+                end = _discard_url_paste(state)
+                if end in ("\x03", "\x1b"):
+                    return "s"
+                ignore_lf = end == "\r"
+                print(_PASTE_NOTICE)
+                continue
+            prefix_until = time.monotonic() + _PASTE_GAP if ch.lower() == "h" and "h" not in valid else None
+            if ch == "\x16":  # Ctrl+V from consoles that don't expand the paste
+                print(_PASTE_NOTICE)
+                continue
             if ch in ("\x00", "\xe0"):
                 msvcrt.getwch()  # discard arrow/function key
                 continue
@@ -398,7 +442,7 @@ def inspect_and_pick_formats(url: str, referer: Optional[str] = None, state: Opt
         cmd.extend(["--cookies-from-browser", state.config["browser_cookies"]])
     if referer:
         cmd.extend(["--referer", referer])
-    cmd.extend(["-F", url])
+    cmd.extend(["-F", "--", url])
 
     try:
         # yt-dlp writes straight to the terminal: hide live regions meanwhile.
@@ -477,14 +521,17 @@ def prompt_video_quality(
         print("\n".join(lines))
 
         prompt = (
-            f"{Fore.LIGHTWHITE_EX}Press a key [1-9, a, b, 0, f, t, s] or "
-            f"{Fore.GREEN}Enter for default (#{default_pid} - {default_name}){Fore.LIGHTWHITE_EX}: {Style.RESET_ALL}"
+            f"{Fore.LIGHTWHITE_EX}Quality [1-9, a, b, 0, f, t, s] "
+            f"{Fore.GREEN}Enter = #{default_pid} {default_name}{Fore.LIGHTWHITE_EX}: {Style.RESET_ALL}"
         )
         valid_keys = {k for k, *_ in _QUALITY_MENU} | {"t", "s"}
         choice = read_single_choice(valid_keys, default_val=str(default_pid), state=state, prompt=prompt)
 
         if choice in ("t", "title", "name"):
             new_title = ask_text(f"{Fore.CYAN}🎬 Enter movie/video title: {Style.RESET_ALL}", state)
+            if _URL_INPUT.search(new_title):
+                print("A link cannot be used as a movie title. Choose a quality or press t to rename.")
+                continue
             if new_title and job is not None:
                 job.display_title = new_title.strip()
                 print(f"{Fore.GREEN}[✓] Title set to:{Style.RESET_ALL} {Fore.LIGHTGREEN_EX}{job.display_title}{Style.RESET_ALL}")

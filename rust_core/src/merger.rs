@@ -114,11 +114,10 @@ pub fn cleanup_orphaned_fragments_impl(directory: &Path, protected: &HashSet<Str
             Some(s) => s,
             None => continue,
         };
-        let frag_idx = match fname.rfind("-Frag") {
-            Some(idx) => idx,
-            None => continue,
+        let name = fname.strip_suffix(".part").unwrap_or(fname);
+        let Some((base, _)) = parse_fragment_filename(name) else {
+            continue;
         };
-        let base = &fname[..frag_idx];
         if !protected.is_empty() && protected.contains(base) {
             continue;
         }
@@ -234,9 +233,6 @@ pub fn stitch_fragments_py(
                 }
             }
 
-            if delete_frags {
-                let _ = fs::remove_file(fpath);
-            }
             Ok((delta, true))
         });
 
@@ -271,6 +267,11 @@ pub fn stitch_fragments_py(
     py.allow_threads(|| out_file.flush())
         .map_err(|e| PyIOError::new_err(format!("Failed flushing '{}': {}", target_path, e)))?;
 
+    if delete_frags {
+        for path in frag_paths {
+            let _ = fs::remove_file(path);
+        }
+    }
     Ok((written_bytes, false))
 }
 

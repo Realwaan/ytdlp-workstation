@@ -31,6 +31,8 @@ fn capabilities() -> Vec<&'static str> {
         "zero_copy_progress_parser",
         "parallel_http2_sniffer",
         "buffered_archive_indexer",
+        "incremental_archive_tail_sync",
+        "http2_json_webhook_poster",
     ]
 }
 
@@ -135,7 +137,7 @@ fn parse_m3u8_playlist(
 /// Download an unencrypted VOD HLS `.m3u8` stream directly into `output_path` with sliding-window
 /// HTTP/2 segment concurrency and zero temporary fragment files on disk.
 #[pyfunction]
-#[pyo3(signature = (manifest_url, output_path, headers=HashMap::new(), max_height=None, concurrency=16, max_retries=8, timeout_secs=25.0, progress_interval_ms=100, check_cancelled=None, on_progress=None))]
+#[pyo3(signature = (manifest_url, output_path, headers=HashMap::new(), max_height=None, codec_pref=None, concurrency=16, max_retries=8, timeout_secs=25.0, progress_interval_ms=100, check_cancelled=None, on_progress=None))]
 #[allow(clippy::too_many_arguments)]
 fn download_hls_stream(
     py: Python<'_>,
@@ -143,6 +145,7 @@ fn download_hls_stream(
     output_path: &str,
     headers: HashMap<String, String>,
     max_height: Option<u32>,
+    codec_pref: Option<&str>,
     concurrency: usize,
     max_retries: u32,
     timeout_secs: f64,
@@ -156,6 +159,7 @@ fn download_hls_stream(
         output_path,
         headers,
         max_height,
+        codec_pref,
         concurrency,
         max_retries,
         timeout_secs,
@@ -198,6 +202,13 @@ fn sniff_webpage(py: Python<'_>, page_url: &str, timeout: f64) -> Option<RustSni
     py.allow_threads(|| sniffer::sniff_webpage_impl(page_url, timeout))
 }
 
+/// Fetch a single webpage asynchronously and extract ALL embedded media streams in priority order.
+#[pyfunction]
+#[pyo3(signature = (page_url, timeout=8.0))]
+fn sniff_webpage_all(py: Python<'_>, page_url: &str, timeout: f64) -> Vec<RustSniffedMedia> {
+    py.allow_threads(|| sniffer::sniff_webpage_all_impl(page_url, timeout))
+}
+
 /// Fetch multiple webpages concurrently on Tokio's async HTTP pool and extract media streams.
 #[pyfunction]
 #[pyo3(signature = (page_urls, timeout=8.0, max_concurrency=16))]
@@ -226,6 +237,19 @@ fn fetch_urls_parallel(
     timeout: f64,
 ) -> Vec<Option<(u16, String, String)>> {
     py.allow_threads(|| sniffer::fetch_urls_parallel_impl(requests, timeout))
+}
+
+/// Dispatch an HTTP POST JSON payload on Tokio's pooled HTTP/2 client outside the GIL, returning HTTP status code.
+#[pyfunction]
+#[pyo3(signature = (url, json_body, headers=HashMap::new(), timeout=6.0))]
+fn http_post_json(
+    py: Python<'_>,
+    url: &str,
+    json_body: &str,
+    headers: HashMap<String, String>,
+    timeout: f64,
+) -> Option<u16> {
+    py.allow_threads(|| sniffer::http_post_json_impl(url, json_body, headers, timeout))
 }
 
 /// Strip marketing tracking parameters (`utm_*`, `si`, `fbclid`, etc.) from a single URL.
@@ -327,9 +351,11 @@ fn ytdlp_rust_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(extract_media_from_html, m)?)?;
     m.add_function(wrap_pyfunction!(extract_all_media_from_html, m)?)?;
     m.add_function(wrap_pyfunction!(sniff_webpage, m)?)?;
+    m.add_function(wrap_pyfunction!(sniff_webpage_all, m)?)?;
     m.add_function(wrap_pyfunction!(sniff_webpages_batch, m)?)?;
     m.add_function(wrap_pyfunction!(follow_redirects, m)?)?;
     m.add_function(wrap_pyfunction!(fetch_urls_parallel, m)?)?;
+    m.add_function(wrap_pyfunction!(http_post_json, m)?)?;
     m.add_function(wrap_pyfunction!(clean_url, m)?)?;
     m.add_function(wrap_pyfunction!(clean_urls_batch, m)?)?;
     m.add_function(wrap_pyfunction!(is_valid_media_url, m)?)?;

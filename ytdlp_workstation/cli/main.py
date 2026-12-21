@@ -14,13 +14,14 @@ import threading
 from pathlib import Path
 from typing import Optional
 
+from .. import __version__
 from ..core.state import STATE, DownloadJob, AppState, resolve_state
 from ..core.config import DEFAULT_DOWNLOAD_DIR, CONFIG_FILE, YTDLP_EXE
 from ..queue.manager import QueueManager
 from ..queue.subscription_scheduler import SubscriptionScheduler
 from ..engine.process_supervisor import SUPERVISOR
 from ..core.webhooks import WEBHOOK_DISPATCHER
-from ..utils.system import cleanup_orphaned_fragments, bootstrap_workstation_environment, set_console_title
+from ..utils.system import bootstrap_workstation_environment, set_console_title
 from .console import CONSOLE
 from .ui import (
     Fore,
@@ -38,14 +39,15 @@ from .repl import run_repl
 def main(state: Optional[AppState] = None):
     state = resolve_state(state)
 
-    set_console_title("YT-DLP Supercharged Workstation v2.0")
+    set_console_title(f"YT-DLP Supercharged Workstation v{__version__}")
 
     bootstrap_workstation_environment()
     CONSOLE.install()
 
     # Initialize Concurrent Queue Manager
     workers = state.config.get("max_concurrent_downloads", 2)
-    queue_mgr = QueueManager(max_workers=workers, state=state)
+    journal = state.config_manager.config_path.with_name("queue.sqlite3")
+    queue_mgr = QueueManager(max_workers=workers, state=state, journal_path=journal)
 
     def _render_started(job: DownloadJob, preset_name: str):
         print(format_job_started(job, preset_name))
@@ -98,19 +100,14 @@ def main(state: Optional[AppState] = None):
         sub_scheduler.stop()
         WEBHOOK_DISPATCHER.uninstall()
         state.stop_requested = True
-        queue_mgr.stop_requested = True
         # Stop background web telemetry server if active
         from ..web.server import get_dashboard_server
         web_srv = get_dashboard_server()
         if web_srv:
             web_srv.stop()
 
-        # Reap all supervised subprocesses (yt-dlp, ffmpeg, aria2c) to avoid
-        # orphaned processes holding file locks on Windows.
-        SUPERVISOR.reap_all()
-        # Give worker threads a moment to notice stop_requested and exit.
-        for t in queue_mgr._worker_threads:
-            t.join(timeout=1.0)
+        # Shut down worker pool and reap all supervised subprocesses cleanly.
+        queue_mgr.shutdown(timeout=1.5)
         CONSOLE.uninstall()
 
 

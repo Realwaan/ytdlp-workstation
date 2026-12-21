@@ -1,0 +1,15 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "ytdlp-rust-core"
+dynamic = ["version"]
+description = "Native Rust PyO3 acceleration core for YT-DLP Workstation (Tokio HTTP/2 HLS engine, MP4 box walker, coalesced fragment stitcher, DFA URL & progress parsers, and FxHash archive arena)."
+requires-python = ">=3.8"
+license = { text = "MIT" }
+
+[tool.maturin]
+module-name = "ytdlp_rust_core"
+features = ["extension-module"]
+strip = true

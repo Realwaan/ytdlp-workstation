@@ -140,7 +140,8 @@ def _extract_all_media_python(html: str, page_url: str) -> List[SniffedMediaResu
     for rx in (RE_OG_VIDEO, RE_OG_VIDEO_ALT):
         for m_og in rx.finditer(html):
             cand = _resolve_relative_url(page_url, m_og.group(1).strip())
-            if cand.startswith("http") and not cand.lower().endswith((".html", ".htm", ".php")):
+            cand_path = cand.split("?", 1)[0].split("#", 1)[0].lower()
+            if cand.startswith("http") and not cand_path.endswith((".html", ".htm", ".php", ".asp", ".aspx")):
                 _push(cand, clean_title, "og:video")
 
     # 2. JSON-LD structured data (VideoObject)
@@ -265,6 +266,13 @@ def sniff_web_media(page_url: str, timeout: float = 8.0) -> List[SniffedMediaRes
     """Fetch webpage and return list of all sniffed media streams."""
     if not page_url or not page_url.startswith(("http://", "https://")):
         return []
+    if (
+        is_rust_enabled()
+        and rust_core is not None
+        and hasattr(rust_core, "sniff_webpage_all")
+        and _is_urlopen_unpatched()
+    ):
+        return [_from_rust_media(rm) for rm in rust_core.sniff_webpage_all(page_url, float(timeout))]
     return _sniff_webpage_urllib(page_url, timeout=timeout, all_streams=True)
 
 

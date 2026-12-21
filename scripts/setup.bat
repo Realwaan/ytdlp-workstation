@@ -1,7 +1,7 @@
 @echo off
 setlocal enabledelayedexpansion
 
-:: YT-DLP Supercharged Workstation - Automated Setup Wizard v2.0
+:: YT-DLP Supercharged Workstation - Automated Setup Wizard v2.1
 :: Pure ASCII batch - no box-drawing or Unicode art (cmd.exe safe)
 title YT-DLP Supercharged Workstation - Setup Wizard
 chcp 65001 >nul
@@ -19,7 +19,7 @@ set "VLINE=|"
 cls
 echo.
 echo  +-------------------------------------------------------------+
-echo  ^|              AUTOMATED SETUP WIZARD v2.0                    ^|
+echo  ^|              AUTOMATED SETUP WIZARD v2.1                    ^|
 echo  +-------------------------------------------------------------+
 echo   This wizard will install Python, yt-dlp, and FFmpeg for you.
 echo.
@@ -36,7 +36,7 @@ set "PYTHON_EXE="
 python -c "import sys; exit(0 if sys.hexversion >= 0x03080000 else 1)" >nul 2>&1
 if %errorlevel% equ 0 (
     set "PYTHON_EXE=python"
-    echo   %OK% Found python (PATH)
+    echo   %OK% Found python ^(PATH^)
     goto :PYTHON_READY
 )
 
@@ -49,6 +49,7 @@ if %errorlevel% equ 0 (
 
 echo   %BULLET% Python 3.8+ not detected - downloading official installer...
 call :INSTALL_PYTHON
+if errorlevel 1 exit /b 1
 
 :PYTHON_READY
 if "!PYTHON_EXE!"=="" set "PYTHON_EXE=python"
@@ -62,6 +63,10 @@ echo   colorama, pyperclip, yt-dlp
 if !errorlevel! neq 0 (
     echo   %BULLET% Quiet install failed, retrying with --user flag...
     !PYTHON_EXE! -m pip install -r requirements.txt --user --quiet
+    if errorlevel 1 (
+        echo   %X% Python dependency installation failed.
+        exit /b 1
+    )
 )
 echo   %OK% Python dependencies installed.
 
@@ -90,6 +95,7 @@ if exist "bin\yt-dlp.exe" (
 ) else (
     echo   %X% Could not auto-download yt-dlp.exe.
     echo     Manual: https://github.com/yt-dlp/yt-dlp/releases
+    exit /b 1
 )
 
 :YTDLP_READY
@@ -121,6 +127,7 @@ if exist "bin\ffmpeg.exe" (
 ) else (
     echo   %X% Could not auto-download FFmpeg.
     echo     Manual: https://www.gyan.dev/ffmpeg/builds
+    exit /b 1
 )
 
 :FFMPEG_READY
@@ -139,6 +146,11 @@ if not exist "downloads" (
     echo   %OK% Created downloads folder
 )
 echo   %OK% Configuration initialized.
+
+:: Verify dependencies before reporting success.
+set "PATH=%CD%\bin;!PATH!"
+!PYTHON_EXE! -c "import colorama, pyperclip, yt_dlp" || exit /b 1
+ffmpeg -version >nul 2>&1 || exit /b 1
 
 :: Done
 echo.
@@ -173,7 +185,7 @@ set "PY_URL=https://www.python.org/ftp/python/3.12.7/python-3.12.7-amd64.exe"
 where curl.exe >nul 2>&1
 if %errorlevel% equ 0 (
     echo   !ARROW! Downloading via curl...
-    curl.exe -L -# -o "!PY_INSTALLER!" "!PY_URL!"
+    curl.exe -fL -# -o "!PY_INSTALLER!" "!PY_URL!"
 ) else (
     echo   !ARROW! Downloading via PowerShell...
     powershell -NoProfile -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; (New-Object Net.WebClient).DownloadFile('!PY_URL!', '!PY_INSTALLER!')"
@@ -211,13 +223,13 @@ if %errorlevel% equ 0 (
 )
 
 echo   %X% Python installed but not detected. Please restart your terminal.
-exit /b 0
+exit /b 1
 
 
 :DOWNLOAD_YTDLP
 where curl.exe >nul 2>&1
 if %errorlevel% equ 0 (
-    curl.exe -L -# -o "bin\yt-dlp.exe" "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+    curl.exe -fL -# -o "bin\yt-dlp.exe" "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
 ) else (
     powershell -NoProfile -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; (New-Object Net.WebClient).DownloadFile('https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe', 'bin\yt-dlp.exe')"
 )

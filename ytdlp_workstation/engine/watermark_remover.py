@@ -23,6 +23,10 @@ __all__ = [
 ]
 
 
+def _ffmpeg_bin() -> str:
+    return str(FFMPEG_EXE) if FFMPEG_EXE.exists() else "ffmpeg"
+
+
 def build_delogo_cmd(
     input_file: Path,
     output_file: Path,
@@ -33,7 +37,7 @@ def build_delogo_cmd(
 ) -> List[str]:
     """Build FFmpeg command to remove a static watermark using delogo filter."""
     return [
-        str(FFMPEG_EXE),
+        _ffmpeg_bin(),
         "-y",
         "-i",
         str(input_file),
@@ -55,7 +59,7 @@ def build_crop_cmd(
 ) -> List[str]:
     """Build FFmpeg command to crop video dimensions."""
     return [
-        str(FFMPEG_EXE),
+        _ffmpeg_bin(),
         "-y",
         "-i",
         str(input_file),

@@ -23,7 +23,7 @@ from ..extractors.no_watermark import resolve_no_watermark_media
 from ..utils.clipboard import get_clipboard_text
 from ..utils.notifications import play_sound
 from ..utils.system import open_file_or_folder, set_console_title, reset_console_title
-from .ui import Fore, Style, format_job_progress, format_linux_bar
+from .ui import enqueue_with_feedback, Fore, Style, format_job_progress, format_linux_bar
 from .commands import get_next_rank_number
 
 
@@ -202,21 +202,23 @@ def run_rank_loop(target_dir: Optional[Path] = None):
                 preset_override=1,  # Best Available MP4
                 force_video=True,
                 needs_quality_prompt=False,
+                skip_archive=True,
             )
 
-            queue_mgr.enqueue(job)
+            if not enqueue_with_feedback(queue_mgr, job):
+                continue
             print(f"{Fore.GREEN}[+] Queued download for Rank #{rank_num} -> {target_output_file.name}{Style.RESET_ALL}")
 
             # Wait for this job to reach a terminal state (including STARTING and
             # FFmpeg PROCESSING) before prompting for the next slot.
-            while job.status not in ("COMPLETED", "FAILED", "CANCELLED"):
+            while not STATE.stop_requested and job.status not in ("COMPLETED", "FAILED", "CANCELLED"):
                 time.sleep(0.2)
 
     except (KeyboardInterrupt, EOFError):
         pass
     finally:
         reset_console_title()
-        queue_mgr.stop_requested = True
+        queue_mgr.shutdown(timeout=1.5)
         print(f"\n{Fore.YELLOW}Exited YT Automation Ranking Downloader. Goodbye!{Style.RESET_ALL}\n")
 
 

@@ -19,16 +19,18 @@ __all__ = [
 ]
 
 import re
+import shutil
+import tempfile
 import time
 import struct
-import subprocess
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from ..core.config import DEFAULT_DOWNLOAD_DIR, FFMPEG_EXE
+from ..core.config import DEFAULT_DOWNLOAD_DIR
 from ..core.state import DownloadJob
 from ..utils.system import sanitize_filename, set_console_title, reset_console_title
-from .fragment_registry import claimed_by_others
+from .fragment_registry import claimed_by_others, owned_bases
+from .media_output import remux_and_publish
 from .rust_accel import is_rust_enabled, rust_core
 
 _FRAG_RE = re.compile(r"^(?P<base>.+?)-Frag(?P<num>\d+)$")
@@ -50,12 +52,16 @@ def find_fragment_groups(
         return {}
 
     protected = claimed_by_others(for_job)
+    allowed = owned_bases(for_job, directory) if for_job is not None else None
+    if allowed == set():
+        return {}
 
     if is_rust_enabled() and rust_core is not None:
         raw_groups = rust_core.find_fragment_groups(str(directory), list(protected))
         return {
             base: [(int(num), Path(p_str)) for num, p_str in items]
             for base, items in raw_groups.items()
+            if allowed is None or base in allowed
         }
 
     groups: Dict[str, List[Tuple[int, Path]]] = {}
@@ -64,7 +70,7 @@ def find_fragment_groups(
         if not m:
             continue
         base = m.group("base")
-        if base in protected or not p.is_file():
+        if base in protected or (allowed is not None and base not in allowed) or not p.is_file():
             continue
         num = int(m.group("num"))
         groups.setdefault(base, []).append((num, p))
@@ -214,37 +220,15 @@ def merge_fragment_group(
 
     job.status = "DOWNLOADING"
 
-    # Determine output file path
-    if output_title:
-        clean_title = sanitize_filename(output_title)
-        if not clean_title.lower().endswith(".mp4"):
-            clean_title = f"{clean_title}.mp4"
-        target_file = directory / clean_title
-    else:
-        target_file = base_file
+    # Keep the original .part file as input, but recover to the media container.
+    media_file = base_file.with_suffix("") if base_file.suffix.lower() == ".part" else base_file
+    extensions = (".mp4", ".mkv", ".webm", ".m4a", ".mov", ".ts")
+    default_ext = media_file.suffix if media_file.suffix.lower() in extensions else ".mp4"
+    destination = directory / sanitize_filename(output_title) if output_title else media_file
+    if destination.suffix.lower() not in extensions:
+        destination = directory / (destination.name + default_ext)
 
-    # Check if base_file had a second stream appended onto an older completed MP4
     split_offset = _find_embedded_second_ftyp_offset(base_file) if base_file.exists() else None
-    if split_offset is not None and split_offset > 0:
-        if target_file == base_file:
-            stem = base_file.stem
-            target_file = directory / f"{stem} [Merged-{int(time.time()) % 100000}].mp4"
-
-        if is_rust_enabled() and rust_core is not None:
-            rust_core.split_appended_mp4_stream(str(base_file), str(target_file), int(split_offset))
-        else:
-            # Extract the appended prefix (Frag 0..K) into target_file, then truncate base_file
-            with open(base_file, "rb") as src, open(target_file, "wb") as dst:
-                src.seek(split_offset)
-                while True:
-                    chunk = src.read(16 * 1024 * 1024)
-                    if not chunk:
-                        break
-                    dst.write(chunk)
-            with open(base_file, "r+b") as src_trunc:
-                src_trunc.truncate(split_offset)
-    elif target_file != base_file and base_file.exists() and not target_file.exists():
-        base_file.rename(target_file)
 
     def _emit_merge_progress(
         written_bytes: int,
@@ -275,112 +259,98 @@ def merge_fragment_group(
         if on_progress:
             on_progress(job)
 
-    if is_rust_enabled() and rust_core is not None:
-        frag_path_strs = [str(p) for _, p in frags]
-        _, was_cancelled = rust_core.stitch_fragments(
-            str(target_file),
-            frag_path_strs,
-            True,
-            100,
-            job.is_cancelled.is_set,
-            _emit_merge_progress,
-        )
-        if was_cancelled:
-            job.status = "CANCELLED"
-            return None
-    else:
-        total_frags = len(frags)
-        prefix_bytes = target_file.stat().st_size if target_file.exists() else 0
-        remaining_bytes = sum(p.stat().st_size for _, p in frags if p.exists())
-        grand_total_bytes = prefix_bytes + remaining_bytes
-        written_bytes = prefix_bytes
-
-        start_t = time.time()
-        last_ui_ts = 0.0
-
-        with open(target_file, "ab") as out_f:
-            for idx, (frag_num, frag_path) in enumerate(frags, 1):
-                if job.is_cancelled.is_set():
+    if job.is_cancelled.is_set():
+        job.status = "CANCELLED"
+        return None
+    inputs = [path for _, path in frags]
+    try:
+        with tempfile.TemporaryDirectory(dir=directory, prefix=".merge-") as tmp:
+            target_file = Path(tmp) / "stream.bin"
+            if base_file.is_file():
+                with base_file.open("rb") as src, target_file.open("wb") as dst:
+                    src.seek(split_offset or 0)
+                    shutil.copyfileobj(src, dst, 1024 * 1024)
+            expected = (target_file.stat().st_size if target_file.exists() else 0)
+            expected += sum(path.stat().st_size for path in inputs)
+            if is_rust_enabled() and rust_core is not None:
+                frag_path_strs = [str(p) for _, p in frags]
+                _, was_cancelled = rust_core.stitch_fragments(
+                    str(target_file),
+                    frag_path_strs,
+                    False,
+                    100,
+                    job.is_cancelled.is_set,
+                    _emit_merge_progress,
+                )
+                if was_cancelled:
                     job.status = "CANCELLED"
                     return None
-                if not frag_path.exists():
-                    continue
+            else:
+                total_frags = len(frags)
+                prefix_bytes = target_file.stat().st_size if target_file.exists() else 0
+                grand_total_bytes = expected
+                written_bytes = prefix_bytes
 
-                with open(frag_path, "rb") as in_f:
-                    while True:
-                        buf = in_f.read(8 * 1024 * 1024)
-                        if not buf:
-                            break
-                        out_f.write(buf)
-                        written_bytes += len(buf)
+                start_t = time.time()
+                last_ui_ts = 0.0
 
-                try:
-                    frag_path.unlink(missing_ok=True)
-                except Exception:
-                    pass
+                with open(target_file, "ab") as out_f:
+                    for idx, (frag_num, frag_path) in enumerate(frags, 1):
+                        if job.is_cancelled.is_set():
+                            job.status = "CANCELLED"
+                            return None
 
-                now_mono = time.monotonic()
-                if idx == 1 or idx == total_frags or (now_mono - last_ui_ts) >= 0.1:
-                    last_ui_ts = now_mono
-                    _emit_merge_progress(
-                        written_bytes=written_bytes,
-                        grand_total_bytes=grand_total_bytes,
-                        prefix_bytes=prefix_bytes,
-                        elapsed_secs=time.time() - start_t,
-                        idx=idx,
-                        total_frags=total_frags,
-                    )
+                        with open(frag_path, "rb") as in_f:
+                            while True:
+                                buf = in_f.read(8 * 1024 * 1024)
+                                if not buf:
+                                    break
+                                out_f.write(buf)
+                                written_bytes += len(buf)
 
-            out_f.flush()
+                        now_mono = time.monotonic()
+                        if idx == 1 or idx == total_frags or (now_mono - last_ui_ts) >= 0.1:
+                            last_ui_ts = now_mono
+                            _emit_merge_progress(
+                                written_bytes=written_bytes,
+                                grand_total_bytes=grand_total_bytes,
+                                prefix_bytes=prefix_bytes,
+                                elapsed_secs=time.time() - start_t,
+                                idx=idx,
+                                total_frags=total_frags,
+                            )
 
-    if ytdl_file.exists():
+                    out_f.flush()
+
+            if target_file.stat().st_size != expected:
+                raise OSError("Incomplete fragment merge")
+            job.status = "PROCESSING"
+            if on_progress:
+                on_progress(job)
+            result = remux_and_publish(target_file, destination, job)
+            if result is None:
+                job.status = "CANCELLED" if job.is_cancelled.is_set() else "FAILED"
+                job.error_message = "Could not remux fragments. Recovery files retained."
+                return None
+    except OSError as exc:
+        job.status = "FAILED"
+        job.error_message = str(exc)
+        return None
+    finally:
+        reset_console_title()
+
+    for path in [*inputs, ytdl_file]:
         try:
-            ytdl_file.unlink(missing_ok=True)
-        except Exception:
+            path.unlink(missing_ok=True)
+        except OSError:
             pass
-
-    # Remux container with FFmpeg (-c copy) so moov/moof index is clean and seekable
-    job.status = "PROCESSING"
-    job.progress_pct = 100.0
-    if on_progress:
-        on_progress(job)
-
-    ffmpeg_bin = str(FFMPEG_EXE) if FFMPEG_EXE.exists() else "ffmpeg"
-    temp_remux = target_file.with_suffix(".remux.mp4")
-    try:
-        res = subprocess.run(
-            [
-                ffmpeg_bin,
-                "-y",
-                "-loglevel", "error",
-                "-i", str(target_file),
-                "-c", "copy",
-                str(temp_remux),
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=False,
-        )
-        if res.returncode == 0 and temp_remux.exists() and temp_remux.stat().st_size > 0:
-            temp_remux.replace(target_file)
-        elif temp_remux.exists():
-            temp_remux.unlink(missing_ok=True)
-    except Exception:
-        if temp_remux.exists():
-            try:
-                temp_remux.unlink(missing_ok=True)
-            except Exception:
-                pass
-
-    job.saved_filename = target_file.name
-    job.output_path = str(target_file)
+    job.saved_filename = result.name
+    job.output_path = str(result)
     job.status = "COMPLETED"
     job.progress_pct = 100.0
     if on_progress:
         on_progress(job)
-    reset_console_title()
-    return target_file
+    return result
 
 
 def merge_all_pending_fragments(

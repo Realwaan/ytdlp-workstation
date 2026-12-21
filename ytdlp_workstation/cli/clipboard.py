@@ -18,6 +18,7 @@ from ..queue.manager import QueueManager
 from ..extractors.url_detector import is_valid_media_url, extract_media_url, clean_url
 from ..extractors.referer import (
     auto_detect_referer,
+    is_mainstream_platform,
     is_valid_streaming_referer,
     KNOWN_STREAMING_DOMAINS,
     CDN_TO_REFERER_MAP,
@@ -30,9 +31,9 @@ from ..utils.clipboard import get_clipboard_text
 from ..utils.notifications import play_sound
 from . import inbox
 from .console import CONSOLE
-from .input_reader import prompt_video_quality
+from .input_reader import prompt_video_quality, read_single_choice
 from .command_dispatcher import enqueue_spotify_download
-from .ui import Fore, Style
+from .ui import enqueue_with_feedback, Fore, Style
 
 
 def _resolve_state(state: Optional[AppState] = None) -> AppState:
@@ -50,10 +51,72 @@ def _prompt_and_enqueue(url: str, auto_ref: Optional[str], queue_mgr: QueueManag
     if chosen_preset is not None or custom_fmt is not None:
         job.preset_override = chosen_preset
         job.custom_format_str = custom_fmt
-        queue_mgr.enqueue(job)
+        if not enqueue_with_feedback(queue_mgr, job):
+            return
         title_note = f"{Fore.LIGHTGREEN_EX}{job.display_title}{Style.RESET_ALL} — " if job.display_title else ""
         ref_note = f" {Fore.LIGHTBLACK_EX}(referer: {auto_ref}){Style.RESET_ALL}" if auto_ref else ""
         print(f"{Fore.GREEN}[+] Queued{Style.RESET_ALL} {Fore.CYAN}[{job.id}]{Style.RESET_ALL} {title_note}{url}{ref_note}\n")
+
+
+def _resolve_clipboard_media(url: str, state: AppState):
+    """Perform network lookups only in auto mode or after confirmation."""
+    explicit_ref: Optional[str] = None
+    nowm_title: Optional[str] = None
+    if state.config.get("prefer_no_watermark", True):
+        try:
+            nowm = resolve_no_watermark_media(url)
+        except Exception:
+            nowm = None
+        if nowm and nowm.direct_url:
+            url = nowm.direct_url
+            explicit_ref = nowm.referer or None
+            nowm_title = nowm.title or None
+            print(f"\n{Fore.GREEN}[💧] Auto-detected clean unwatermarked stream for {nowm.platform}!{Style.RESET_ALL}")
+
+    auto_ref = explicit_ref or auto_detect_referer(url, last_seen_website=state.last_seen_website, default_referer=state.config.get("default_stream_referer", "https://movy.sx/"))
+    if auto_ref:
+        print(f"\n{Fore.GREEN}[⚡] Auto-detected Cloud Stream! Attached Referer:{Style.RESET_ALL} {Fore.CYAN}{auto_ref}{Style.RESET_ALL}")
+
+    detected_title = nowm_title
+    if not detected_title and (auto_ref or ".m3u8" in url.lower() or "/vd/" in url.lower()):
+        detected_title = detect_stream_title(url, last_seen_website=state.last_seen_website)
+        if detected_title:
+            print(f"{Fore.GREEN}[🎬] Auto-detected Movie Title:{Style.RESET_ALL} {Fore.LIGHTGREEN_EX}{detected_title}{Style.RESET_ALL}")
+
+    return url, auto_ref, detected_title
+
+
+def _confirm_and_enqueue(
+    url: str,
+    auto_ref: Optional[str],
+    queue_mgr: QueueManager,
+    state: AppState,
+    detected_title: Optional[str] = None,
+    is_spotify: bool = False,
+) -> None:
+    """Confirm clipboard URL on the main REPL thread before enqueuing."""
+    label = f"{detected_title} ({url})" if detected_title else url
+    choice = read_single_choice(
+        {"y", "n", "s"},
+        default_val="n",
+        state=state,
+        prompt=f"{Fore.CYAN}[?] Download clipboard link? {Fore.WHITE}{label[:65]}{Fore.CYAN} [y/N]: {Style.RESET_ALL}",
+    )
+    if choice != "y":
+        print(f"{Fore.LIGHTBLACK_EX}[!] Skipped clipboard link.{Style.RESET_ALL}\n")
+        return
+    if is_spotify:
+        enqueue_spotify_download(url, queue_mgr, state=state)
+        return
+    url, auto_ref, detected_title = _resolve_clipboard_media(url, state)
+    if state.config.get("ask_quality_each_time", True):
+        _prompt_and_enqueue(url, auto_ref, queue_mgr, state, detected_title)
+        return
+    job = DownloadJob(url=url, referer=auto_ref, display_title=detected_title, needs_quality_prompt=False)
+    if not enqueue_with_feedback(queue_mgr, job):
+        return
+    title_note = f"{Fore.LIGHTGREEN_EX}{job.display_title}{Style.RESET_ALL} — " if job.display_title else ""
+    print(f"{Fore.GREEN}[+] Queued{Style.RESET_ALL} {Fore.CYAN}[{job.id}]{Style.RESET_ALL} {title_note}{url}\n")
 
 
 def clipboard_watcher_thread(queue_mgr: QueueManager, state: Optional[AppState] = None):
@@ -95,7 +158,7 @@ def clipboard_watcher_thread(queue_mgr: QueueManager, state: Optional[AppState] 
         if (
             not matched_site
             and lower_txt.startswith(("http://", "https://"))
-            and not any(p in lower_txt for p in MAINSTREAM_PLATFORMS)
+            and not is_mainstream_platform(lower_txt)
             and not any(c in lower_txt for c in CDN_TO_REFERER_MAP)
             and any(k in lower_txt for k in ("movie", "watch", "stream", "series", "anime"))
         ):
@@ -124,11 +187,9 @@ def clipboard_watcher_thread(queue_mgr: QueueManager, state: Optional[AppState] 
             play_sound("notice", enabled=state.config.get("sound_effects", True))
             print(f"\n{Fore.GREEN}[⚡] Auto-detected Spotify link on Clipboard!{Style.RESET_ALL} {Fore.CYAN}{m_url}{Style.RESET_ALL}")
             if clip_mode == "auto":
-                enqueue_spotify_download(m_url, queue_mgr, state=state)
+                inbox.post(enqueue_spotify_download, m_url, queue_mgr, state)
             elif clip_mode == "prompt":
-                with state.lock:
-                    state.pending_prompt_url = m_url
-                    state.pending_prompt_ref = None
+                inbox.post(_confirm_and_enqueue, m_url, None, queue_mgr, state, None, True)
             continue
 
         # Check media URL
@@ -144,40 +205,18 @@ def clipboard_watcher_thread(queue_mgr: QueueManager, state: Optional[AppState] 
             state.seen_clipboard.add(clean)
 
         play_sound("notice", enabled=state.config.get("sound_effects", True))
-        if state.config.get("prefer_no_watermark", True):
-            try:
-                nowm = resolve_no_watermark_media(url)
-            except Exception:
-                nowm = None
-            if nowm and nowm.direct_url:
-                url = nowm.direct_url
-                if nowm.referer:
-                    state.last_seen_website = nowm.referer
-                print(f"\n{Fore.GREEN}[💧] Auto-detected clean unwatermarked stream for {nowm.platform}!{Style.RESET_ALL}")
-
-        auto_ref = auto_detect_referer(url, last_seen_website=state.last_seen_website, default_referer=state.config.get("default_stream_referer", "https://movy.sx/"))
-        if auto_ref:
-            print(f"\n{Fore.GREEN}[⚡] Auto-detected Cloud Stream! Attached Referer:{Style.RESET_ALL} {Fore.CYAN}{auto_ref}{Style.RESET_ALL}")
-
-        detected_title = None
-        if auto_ref or ".m3u8" in url.lower() or "/vd/" in url.lower():
-            detected_title = detect_stream_title(url, last_seen_website=state.last_seen_website)
-            if detected_title:
-                print(f"{Fore.GREEN}[🎬] Auto-detected Movie Title:{Style.RESET_ALL} {Fore.LIGHTGREEN_EX}{detected_title}{Style.RESET_ALL}")
+        if clip_mode == "prompt":
+            inbox.post(_confirm_and_enqueue, url, None, queue_mgr, state)
+            continue
+        url, auto_ref, detected_title = _resolve_clipboard_media(url, state)
 
         if clip_mode == "auto":
             needs_prompt = state.config.get("ask_quality_each_time", True)
             if needs_prompt:
-                if CONSOLE.prompt_active:
-                    inbox.post(_prompt_and_enqueue, url, auto_ref, queue_mgr, state, detected_title)
-                else:
-                    _prompt_and_enqueue(url, auto_ref, queue_mgr, state, detected_title)
+                inbox.post(_prompt_and_enqueue, url, auto_ref, queue_mgr, state, detected_title)
             else:
                 job = DownloadJob(url=url, referer=auto_ref, display_title=detected_title, needs_quality_prompt=False)
-                queue_mgr.enqueue(job)
+                if not enqueue_with_feedback(queue_mgr, job):
+                    return
                 title_note = f"{Fore.LIGHTGREEN_EX}{job.display_title}{Style.RESET_ALL} — " if job.display_title else ""
                 print(f"{Fore.GREEN}[+] Queued{Style.RESET_ALL} {Fore.CYAN}[{job.id}]{Style.RESET_ALL} {title_note}{url}\n")
-        elif clip_mode == "prompt":
-            with state.lock:
-                state.pending_prompt_url = url
-                state.pending_prompt_ref = auto_ref

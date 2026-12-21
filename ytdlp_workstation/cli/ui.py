@@ -30,9 +30,10 @@ except ImportError:
     Fore = Style = Back = DummyColor()
 
 from ..core.state import DownloadJob, AppState, resolve_state
-from ..core.config import DEFAULT_DOWNLOAD_DIR, ARIA2C_EXE
+from ..core.config import DEFAULT_DOWNLOAD_DIR, ARIA2C_EXE, parallel_fragments, speed_limit
 from ..core.presets import PRESETS
 from ..engine.rust_accel import is_rust_enabled
+from .. import __version__
 from ..utils.system import get_free_disk_space_gb
 from typing import Optional
 from .console import CONSOLE
@@ -40,6 +41,14 @@ from .console import CONSOLE
 
 def _resolve_state(state: Optional[AppState] = None) -> AppState:
     return resolve_state(state)
+
+
+def enqueue_with_feedback(queue_mgr, job) -> bool:
+    if queue_mgr.enqueue(job):
+        return True
+    reason = "Queue is stopping" if queue_mgr.stop_requested else "Already queued or downloading"
+    print(f"{Fore.YELLOW}[!] {reason}.{Style.RESET_ALL}")
+    return False
 
 
 def clear_screen() -> None:
@@ -78,15 +87,16 @@ def print_banner(active_workers: int = 1, state: Optional[AppState] = None):
 
     rust_tag = " + RUST" if is_rust_enabled() else ""
     engine_badge = (
-        f"{Fore.CYAN}16x TURBO (ARIA2C{rust_tag}){Style.RESET_ALL}"
+        f"{Fore.CYAN}ARIA2C{rust_tag}{Style.RESET_ALL}"
         if ARIA2C_EXE.exists()
         else f"{Fore.GREEN}NATIVE YT-DLP{rust_tag}{Style.RESET_ALL}"
     )
     active_site = getattr(state, "last_seen_website", None) or state.config.get("default_stream_referer", "https://movy.sx/")
     workers_cnt = state.config.get("max_concurrent_downloads", 2)
 
-    banner = f"""{Fore.CYAN}  ⚡ YT-DLP WORKSTATION v2.0 {Fore.LIGHTBLACK_EX}──────────────────────────────────────────────────{Style.RESET_ALL}
+    banner = f"""{Fore.CYAN}  ⚡ YT-DLP WORKSTATION v{__version__} {Fore.LIGHTBLACK_EX}──────────────────────────────────────────────────{Style.RESET_ALL}
   {Fore.WHITE}[●] Engine  :{Style.RESET_ALL} {engine_badge:<25} {Fore.WHITE}[●] Workers :{Style.RESET_ALL} {Fore.GREEN}{workers_cnt} Stream(s){Style.RESET_ALL}
+  {Fore.WHITE}[●] Speed   :{Style.RESET_ALL} {Fore.GREEN}{speed_limit(state.config) or 'Unlimited'}{Style.RESET_ALL}   {Fore.WHITE}[●] Parallel fragments :{Style.RESET_ALL} {parallel_fragments(state.config)}
   {Fore.WHITE}[●] Monitor :{Style.RESET_ALL} {clip_badge:<21} {Fore.WHITE}[●] Archive :{Style.RESET_ALL} {archive_badge}
   {Fore.WHITE}[●] Quality :{Style.RESET_ALL} {quality_badge:<25} {Fore.WHITE}[●] Referer :{Style.RESET_ALL} {Fore.GREEN}{active_site}{Style.RESET_ALL}
   {Fore.WHITE}[●] Folder  :{Style.RESET_ALL} {Fore.CYAN}{download_folder}{Style.RESET_ALL} {Fore.LIGHTBLACK_EX}({disk_badge}){Style.RESET_ALL}
@@ -185,6 +195,7 @@ def print_help(topic: Optional[str] = None) -> None:
   {Fore.CYAN}resume{Style.RESET_ALL}                     : Resume processing pending queue
   {Fore.CYAN}clearqueue{Style.RESET_ALL}                 : Clear pending queue
   {Fore.CYAN}workers <1-5>{Style.RESET_ALL}               : Set max concurrent parallel downloads (e.g. {Fore.YELLOW}workers 3{Style.RESET_ALL})
+  {Fore.CYAN}fragments [auto|1-32]{Style.RESET_ALL}       : Show or set parallel fragments per new download
 """)
     elif t in ("media", "files"):
         print(f"""

@@ -33,6 +33,17 @@ def get_sfx_path(name: str) -> Optional[Path]:
     return None
 
 
+def _escape_drawtext(text: str) -> str:
+    """Escape characters special to FFmpeg's drawtext filter expression."""
+    return (
+        str(text)
+        .replace("\\", "\\\\")
+        .replace("'", "\\'")
+        .replace(":", "\\:")
+        .replace("%", "%%")
+    )
+
+
 def create_vertical_short(
     input_file: Path,
     output_file: Path,
@@ -54,13 +65,14 @@ def create_vertical_short(
     output_file.parent.mkdir(parents=True, exist_ok=True)
     sfx_cues = sfx_cues or []
 
+    escaped_hook = _escape_drawtext(title_hook)
     # 1. Video filter chain
     filter_v = (
         "[0:v]split=2[v_bg][v_fg];"
         "[v_bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=28:28[bg];"
         "[v_fg]scale=1080:-1[fg];"
         "[bg][fg]overlay=0:(H-h)/2[composed];"
-        f"[composed]drawtext=fontfile='{font_path}':text='{title_hook}':"
+        f"[composed]drawtext=fontfile='{font_path}':text='{escaped_hook}':"
         "fontsize=50:fontcolor=white:bordercolor=black:borderw=5:x=(w-text_w)/2:y=260[outv]"
     )
 
@@ -87,8 +99,9 @@ def create_vertical_short(
     else:
         filter_a = "[0:a]acopy[outa]"
 
+    ffmpeg_bin = str(FFMPEG_EXE) if FFMPEG_EXE.exists() else "ffmpeg"
     cmd = [
-        str(FFMPEG_EXE), "-y",
+        ffmpeg_bin, "-y",
         "-t", str(max_duration),
         "-i", str(input_file),
         *audio_inputs,

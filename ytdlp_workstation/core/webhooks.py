@@ -13,8 +13,10 @@ import threading
 import urllib.request
 import urllib.parse
 from typing import Dict, Any, List, Optional
+from .. import __version__
 from .events import BUS, EventType, AppEvent
 from .database import DB
+from ..engine.rust_accel import is_rust_enabled, rust_core
 
 
 class WebhookDispatcher:
@@ -72,14 +74,24 @@ class WebhookDispatcher:
         """Send formatted event payload to a webhook URL."""
         try:
             payload = self.format_payload(webhook_url, event)
-            data = json.dumps(payload).encode("utf-8")
+            json_body = json.dumps(payload)
+            headers = {
+                "Content-Type": "application/json",
+                "User-Agent": "YTDLP-Workstation/2.1 (WebhookDispatcher)",
+            }
+            if (
+                is_rust_enabled()
+                and rust_core is not None
+                and hasattr(rust_core, "http_post_json")
+                and getattr(urllib.request.urlopen, "__module__", "") == "urllib.request"
+            ):
+                status = rust_core.http_post_json(webhook_url, json_body, headers, float(self.timeout))
+                return status is not None and 200 <= int(status) < 300
+
             req = urllib.request.Request(
                 webhook_url,
-                data=data,
-                headers={
-                    "Content-Type": "application/json",
-                    "User-Agent": "YTDLP-Workstation/2.0 (WebhookDispatcher)",
-                },
+                data=json_body.encode("utf-8"),
+                headers=headers,
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
@@ -124,7 +136,7 @@ class WebhookDispatcher:
                         "title": title,
                         "description": desc,
                         "color": color,
-                        "footer": {"text": "YT-DLP Supercharged Workstation v2.0"},
+                        "footer": {"text": f"YT-DLP Supercharged Workstation v{__version__}"},
                         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(event.timestamp)),
                     }
                 ],

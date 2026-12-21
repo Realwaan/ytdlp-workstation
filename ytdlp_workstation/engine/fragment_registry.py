@@ -1,14 +1,8 @@
 """
 Fragment ownership registry.
 
-With several download workers sharing one target folder, a whole-directory scan
-for ``*-Frag<N>`` files (post-download auto-merge, failure cleanup) would also
-pick up fragments that ANOTHER worker is still writing -- stitching them early
-under the wrong title, or deleting them mid-download.
-
-Each engine "claims" the destination filenames it is writing (fragments are
-named ``<destination>-Frag<N>``). Scans then skip bases claimed by other jobs.
-Dependency-free so it can be imported from utils without cycles.
+A manual recovery scan must skip destinations still being written by live jobs.
+A job-specific scan may only use its own registered destinations.
 """
 
 __all__ = ["claim", "release", "claimed_by_others", "fragment_base"]
@@ -18,7 +12,7 @@ from pathlib import Path
 from typing import Dict, Optional, Set
 
 _lock = threading.Lock()
-_claims: Dict[str, Set[str]] = {}
+_claims: Dict[str, Set[Path]] = {}
 
 
 def fragment_base(filename: str) -> str:
@@ -30,11 +24,11 @@ def claim(job_id: str, destination: str) -> None:
     """Record that ``job_id`` is writing ``destination`` (path or bare name)."""
     if not job_id or not destination:
         return
-    name = Path(destination.strip().strip('"')).name
-    if not name:
+    path = Path(destination.strip().strip('"'))
+    if not path.name:
         return
     with _lock:
-        _claims.setdefault(job_id, set()).add(name)
+        _claims.setdefault(job_id, set()).add(path.absolute())
 
 
 def release(job_id: str) -> None:
@@ -49,5 +43,18 @@ def claimed_by_others(job_id: Optional[str] = None) -> Set[str]:
         out: Set[str] = set()
         for jid, names in _claims.items():
             if jid != job_id:
-                out |= names
+                for path in names:
+                    # The CLI reports the final name, native hooks can report the temp name.
+                    out.add(path.name)
+                    if path.suffix.lower() == ".part":
+                        out.add(path.stem)
+                    else:
+                        out.add(path.name + ".part")
         return out
+
+
+def owned_bases(job_id: str, directory: Path) -> Set[str]:
+    """Only allow this job's destinations in this directory."""
+    directory = directory.absolute()
+    with _lock:
+        return {p.name for p in _claims.get(job_id, ()) if p.parent == directory}

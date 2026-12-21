@@ -63,7 +63,8 @@ def test_check_subscription_enqueues_new_videos_and_skips_archived(tmp_path: Pat
         assert enqueued_job.preset_override == 3
         assert "CreatorVideos" in enqueued_job.target_dir
 
-        # vid_002 should now be archived in DB
+        assert not db.is_archived("vid_002")
+        qm.enqueue.call_args.kwargs["on_success"]()
         assert db.is_archived("vid_002") is True
 
 
